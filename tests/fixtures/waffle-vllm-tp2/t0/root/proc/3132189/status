@@ -8,33 +8,33 @@ PPid:	474379
 TracerPid:	0
 Uid:	1000	1000	1000	1000
 Gid:	1000	1000	1000	1000
-FDSize:	1024
+FDSize:	2048
 Groups:	4 27 29 30 46 100 122 988 1000 1001 
 NStgid:	3132189
 NSpid:	3132189
 NSpgid:	3132189
 NSsid:	474379
 Kthread:	0
-VmPeak:	18110884 kB
-VmSize:	18110316 kB
+VmPeak:	18803956 kB
+VmSize:	18740920 kB
 VmLck:	      16 kB
 VmPin:	       0 kB
-VmHWM:	  945632 kB
-VmRSS:	  859276 kB
-RssAnon:	  659300 kB
-RssFile:	  199976 kB
+VmHWM:	 1857324 kB
+VmRSS:	 1347416 kB
+RssAnon:	 1140684 kB
+RssFile:	  206732 kB
 RssShmem:	       0 kB
-VmData:	 7508108 kB
+VmData:	 7828492 kB
 VmStk:	     144 kB
 VmExe:	   81992 kB
 VmLib:	   90228 kB
-VmPTE:	    3840 kB
+VmPTE:	    5908 kB
 VmSwap:	       0 kB
 HugetlbPages:	       0 kB
 CoreDumping:	0
 THP_enabled:	1
 untag_mask:	0xffffffffffffff
-Threads:	97
+Threads:	104
 SigQ:	0/512927
 SigPnd:	0000000000000000
 ShdPnd:	0000000000000000
@@ -55,5 +55,5 @@ Cpus_allowed:	fffff
 Cpus_allowed_list:	0-19
 Mems_allowed:	00000000,00000001
 Mems_allowed_list:	0
-voluntary_ctxt_switches:	777545
-nonvoluntary_ctxt_switches:	5988
+voluntary_ctxt_switches:	1636832
+nonvoluntary_ctxt_switches:	19206

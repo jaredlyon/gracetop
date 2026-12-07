@@ -3,7 +3,7 @@
 //! gracetop replaces escape sequences with ratatui styles and embeds a curated theme bundle.
 //! Colors never replace the ledger glyphs or alert words, and no backgrounds are painted.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::border;
@@ -503,6 +503,7 @@ fn parse_palette(source: &str) -> BTreeMap<String, Option<Rgb>> {
         .iter()
         .map(|&(key, rgb)| (key.to_owned(), Some(rgb)))
         .collect();
+    let mut supplied = BTreeSet::new();
     for line in source.lines().map(str::trim) {
         let Some((key, value)) = line
             .strip_prefix("theme[")
@@ -526,8 +527,23 @@ fn parse_palette(source: &str) -> BTreeMap<String, Option<Rgb>> {
         };
         if value.is_empty() && (key.ends_with("_mid") || key.ends_with("_end")) {
             palette.insert(key.to_owned(), None);
+            supplied.insert(key);
         } else if let Some(rgb) = parse_rgb(value) {
             palette.insert(key.to_owned(), Some(rgb));
+            supplied.insert(key);
+        }
+    }
+    if !source.is_empty() {
+        for (key, fallback) in [
+            ("graph_text", "inactive_fg"),
+            ("meter_bg", "inactive_fg"),
+            ("process_start", "cpu_start"),
+            ("process_mid", "cpu_mid"),
+            ("process_end", "cpu_end"),
+        ] {
+            if !supplied.contains(key) {
+                palette.insert(key.to_owned(), palette[fallback]);
+            }
         }
     }
     palette
@@ -602,6 +618,39 @@ mod tests {
         assert_eq!(p["gpu"], Some([1, 2, 3]));
         assert_eq!(p["cpu_mid"], None);
         assert!(!p.contains_key("unknown"));
+    }
+
+    #[test]
+    fn nord_optional_colors_follow_its_palette_in_both_color_modes() {
+        let source = BUNDLED.iter().find(|(name, _)| *name == "nord").unwrap().1;
+        for mode in [ColorMode::Truecolor, ColorMode::Indexed256] {
+            let t = Theme::resolved("nord", source, mode, GraphSymbol::Braille, false);
+            assert_eq!(t.paint.graph_text, t.paint.inactive);
+            assert_eq!(t.paint.meter_bg, t.paint.inactive);
+            for pct in 0..=100 {
+                assert_eq!(
+                    t.grad(Grad::Process, f64::from(pct)),
+                    t.grad(Grad::Cpu, f64::from(pct))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_optional_colors_and_default_palette_are_preserved() {
+        let p = parse_palette(
+            "theme[inactive_fg]=\"#11\"\ntheme[graph_text]=\"#22\"\ntheme[meter_bg]=\"#33\"\ntheme[cpu_start]=\"#44\"\ntheme[cpu_mid]=\"\"\ntheme[cpu_end]=\"#55\"\ntheme[process_start]=\"#66\"\ntheme[process_mid]=\"\"\ntheme[process_end]=\"#77\"",
+        );
+        assert_eq!(p["graph_text"], Some([34; 3]));
+        assert_eq!(p["meter_bg"], Some([51; 3]));
+        assert_eq!(p["process_start"], Some([102; 3]));
+        assert_eq!(p["process_mid"], None);
+        assert_eq!(p["process_end"], Some([119; 3]));
+        let default = parse_palette("");
+        assert_eq!(default["graph_text"], Some([96; 3]));
+        assert_eq!(default["process_end"], Some([212, 84, 84]));
+        let inherited = parse_palette("theme[cpu_mid]=\"\"");
+        assert_eq!(inherited["process_mid"], None);
     }
 
     #[test]

@@ -15,26 +15,26 @@ NSpid:	413529
 NSpgid:	413529
 NSsid:	413529
 Kthread:	0
-VmPeak:	10275512 kB
-VmSize:	 8280784 kB
+VmPeak:	10275704 kB
+VmSize:	 8556808 kB
 VmLck:	       0 kB
 VmPin:	       0 kB
-VmHWM:	  243672 kB
-VmRSS:	  154528 kB
-RssAnon:	   80000 kB
-RssFile:	   74528 kB
+VmHWM:	  255268 kB
+VmRSS:	  162080 kB
+RssAnon:	   83668 kB
+RssFile:	   78412 kB
 RssShmem:	       0 kB
-VmData:	 6111524 kB
+VmData:	 6125756 kB
 VmStk:	     132 kB
 VmExe:	   81992 kB
-VmLib:	   83188 kB
-VmPTE:	    1092 kB
+VmLib:	   83224 kB
+VmPTE:	    1168 kB
 VmSwap:	       0 kB
 HugetlbPages:	       0 kB
 CoreDumping:	0
 THP_enabled:	1
 untag_mask:	0xffffffffffffff
-Threads:	35
+Threads:	27
 SigQ:	0/512927
 SigPnd:	0000000000000000
 ShdPnd:	0000000000000000
@@ -55,5 +55,5 @@ Cpus_allowed:	fffff
 Cpus_allowed_list:	0-19
 Mems_allowed:	00000000,00000001
 Mems_allowed_list:	0
-voluntary_ctxt_switches:	66218
-nonvoluntary_ctxt_switches:	462
+voluntary_ctxt_switches:	86570
+nonvoluntary_ctxt_switches:	527

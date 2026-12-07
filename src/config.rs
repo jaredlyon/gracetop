@@ -42,6 +42,8 @@ pub struct Config {
     pub theme: String,
     pub graph_symbol: GraphSymbol,
     pub color: ColorChoice,
+    /// Process CPU% per core (top style, can exceed 100) instead of percent of the whole CPU (btop default).
+    pub proc_per_core: bool,
 }
 
 /// History graph glyphs (btop's graph_symbol).
@@ -117,6 +119,7 @@ impl Default for Config {
             theme: "Default".into(),
             graph_symbol: GraphSymbol::Braille,
             color: ColorChoice::Auto,
+            proc_per_core: false,
         }
     }
 }

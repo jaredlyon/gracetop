@@ -20,9 +20,9 @@ VmSize:	 3268588 kB
 VmLck:	       0 kB
 VmPin:	       0 kB
 VmHWM:	  151796 kB
-VmRSS:	   70704 kB
-RssAnon:	   39640 kB
-RssFile:	   31044 kB
+VmRSS:	   83748 kB
+RssAnon:	   52680 kB
+RssFile:	   31048 kB
 RssShmem:	      20 kB
 VmData:	  374012 kB
 VmStk:	     132 kB
@@ -35,7 +35,7 @@ CoreDumping:	0
 THP_enabled:	1
 untag_mask:	0xffffffffffffff
 Threads:	27
-SigQ:	2/512927
+SigQ:	1/512927
 SigPnd:	0000000000000000
 ShdPnd:	0000000000000000
 SigBlk:	fffffffc3bba2800

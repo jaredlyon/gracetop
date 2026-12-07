@@ -16,7 +16,7 @@ NSpgid:	0
 NSsid:	0
 Kthread:	1
 Threads:	1
-SigQ:	2/512927
+SigQ:	1/512927
 SigPnd:	0000000000000000
 ShdPnd:	0000000000000000
 SigBlk:	0000000000000000
@@ -36,5 +36,5 @@ Cpus_allowed:	20000
 Cpus_allowed_list:	17
 Mems_allowed:	00000000,00000001
 Mems_allowed_list:	0
-voluntary_ctxt_switches:	64058
+voluntary_ctxt_switches:	79238
 nonvoluntary_ctxt_switches:	3

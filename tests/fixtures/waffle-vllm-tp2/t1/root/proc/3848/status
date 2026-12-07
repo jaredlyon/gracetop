@@ -16,25 +16,25 @@ NSpgid:	3848
 NSsid:	3848
 Kthread:	0
 VmPeak:	 3348828 kB
-VmSize:	 3333244 kB
+VmSize:	 3341756 kB
 VmLck:	       0 kB
 VmPin:	       0 kB
 VmHWM:	  170584 kB
-VmRSS:	   94384 kB
-RssAnon:	   46056 kB
-RssFile:	   48328 kB
+VmRSS:	  104000 kB
+RssAnon:	   57728 kB
+RssFile:	   46272 kB
 RssShmem:	       0 kB
-VmData:	  382796 kB
+VmData:	  391244 kB
 VmStk:	     132 kB
 VmExe:	   73320 kB
 VmLib:	    4708 kB
-VmPTE:	     656 kB
+VmPTE:	     664 kB
 VmSwap:	       0 kB
 HugetlbPages:	       0 kB
 CoreDumping:	0
 THP_enabled:	1
 untag_mask:	0xffffffffffffff
-Threads:	20
+Threads:	25
 SigQ:	3/512927
 SigPnd:	0000000000000000
 ShdPnd:	0000000000000000

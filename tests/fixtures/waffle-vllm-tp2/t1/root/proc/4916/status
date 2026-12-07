@@ -15,20 +15,20 @@ NSpid:	4916
 NSpgid:	3058
 NSsid:	3058
 Kthread:	0
-VmPeak:	 8140772 kB
+VmPeak:	 8140780 kB
 VmSize:	 8140772 kB
 VmLck:	       0 kB
 VmPin:	       0 kB
 VmHWM:	  264496 kB
-VmRSS:	  173308 kB
-RssAnon:	  130804 kB
-RssFile:	   42504 kB
+VmRSS:	  172672 kB
+RssAnon:	  134112 kB
+RssFile:	   38560 kB
 RssShmem:	       0 kB
-VmData:	  643800 kB
+VmData:	  647040 kB
 VmStk:	     132 kB
 VmExe:	   59612 kB
 VmLib:	    6304 kB
-VmPTE:	     908 kB
+VmPTE:	     916 kB
 VmSwap:	       0 kB
 HugetlbPages:	       0 kB
 CoreDumping:	0

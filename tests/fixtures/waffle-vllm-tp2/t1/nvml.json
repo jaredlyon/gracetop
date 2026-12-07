@@ -9,19 +9,25 @@
         "uuid": "GPU-00000000-0000-0000-0000-000000000000",
         "memory_total_bytes": null,
         "memory_used_bytes": null,
+        "memory_error": null,
         "util_gpu_pct": 96,
-        "sm_clock_mhz": 2476,
+        "sm_clock_mhz": 2450,
         "sm_clock_max_mhz": 3003,
-        "temp_c": 70,
-        "power_mw": 43800,
-        "energy_mj": 2947255770,
+        "temp_c": 74,
+        "power_mw": 44339,
+        "energy_mj": 4262811197,
         "throttle_reasons": 0,
         "pstate": 0,
         "processes": {
           "Ok": [
             {
-              "pid": 3232763,
-              "used_bytes": 77255458816,
+              "pid": 3620770,
+              "used_bytes": 77045743616,
+              "graphics": false
+            },
+            {
+              "pid": 65145,
+              "used_bytes": 178765824,
               "graphics": false
             }
           ]

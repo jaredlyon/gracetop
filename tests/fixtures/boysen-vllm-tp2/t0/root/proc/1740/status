@@ -55,5 +55,5 @@ Cpus_allowed:	fffff
 Cpus_allowed_list:	0-19
 Mems_allowed:	00000000,00000001
 Mems_allowed_list:	0
-voluntary_ctxt_switches:	9498
-nonvoluntary_ctxt_switches:	13
+voluntary_ctxt_switches:	12729
+nonvoluntary_ctxt_switches:	15

@@ -36,5 +36,5 @@ Cpus_allowed:	00020
 Cpus_allowed_list:	5
 Mems_allowed:	00000000,00000001
 Mems_allowed_list:	0
-voluntary_ctxt_switches:	75094
+voluntary_ctxt_switches:	91279
 nonvoluntary_ctxt_switches:	0

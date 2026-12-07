@@ -440,7 +440,7 @@ pub struct History {
     /// (pid, start_ticks) -> cpu_pct / 100 (not clamped; can exceed 1), cap PROC_HISTORY_CAP.
     pub proc_cpu: BTreeMap<(u32, u64), VecDeque<f64>>,
     /// Engine port -> generated tokens/s.
-    pub engine_gen_tps: BTreeMap<u16, VecDeque<f64>>,
+    pub engine_gen_tps: BTreeMap<(u16, String), VecDeque<f64>>,
 }
 
 impl History {

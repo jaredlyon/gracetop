@@ -15,20 +15,20 @@ NSpid:	180247	979
 NSpgid:	180247	979
 NSsid:	180247	979
 Kthread:	0
-VmPeak:	 1474400 kB
-VmSize:	  873836 kB
+VmPeak:	 1539604 kB
+VmSize:	  937120 kB
 VmLck:	       0 kB
 VmPin:	       0 kB
 VmHWM:	  334124 kB
-VmRSS:	  267876 kB
-RssAnon:	  117888 kB
+VmRSS:	  266428 kB
+RssAnon:	  116440 kB
 RssFile:	  149988 kB
 RssShmem:	       0 kB
-VmData:	  598140 kB
+VmData:	  661424 kB
 VmStk:	     132 kB
 VmExe:	  275156 kB
 VmLib:	       8 kB
-VmPTE:	    1140 kB
+VmPTE:	    1200 kB
 VmSwap:	       0 kB
 HugetlbPages:	       0 kB
 CoreDumping:	0
@@ -55,5 +55,5 @@ Cpus_allowed:	e7f9f
 Cpus_allowed_list:	0-4,7-14,17-19
 Mems_allowed:	00000000,00000001
 Mems_allowed_list:	0
-voluntary_ctxt_switches:	2
+voluntary_ctxt_switches:	3
 nonvoluntary_ctxt_switches:	0

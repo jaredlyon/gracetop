@@ -1,0 +1,59 @@
+Name:	sshd
+Umask:	0002
+State:	S (sleeping)
+Tgid:	3896062
+Ngid:	0
+Pid:	3896062
+PPid:	6931
+TracerPid:	0
+Uid:	1131072	1131072	1131072	1131072
+Gid:	1131072	1131072	1131072	1131072
+FDSize:	64
+Groups:	 
+NStgid:	3896062	117822
+NSpid:	3896062	117822
+NSpgid:	3896062	117822
+NSsid:	3896062	117822
+Kthread:	0
+VmPeak:	   16536 kB
+VmSize:	   16500 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	    8964 kB
+VmRSS:	    8964 kB
+RssAnon:	    1428 kB
+RssFile:	    7536 kB
+RssShmem:	       0 kB
+VmData:	    1344 kB
+VmStk:	     272 kB
+VmExe:	     856 kB
+VmLib:	   10212 kB
+VmPTE:	      80 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xffffffffffffff
+Threads:	1
+SigQ:	1/512927
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	0000000000000000
+SigIgn:	0000000001001000
+SigCgt:	0000000000004003
+CapInh:	0000000000000000
+CapPrm:	000001ffffffffff
+CapEff:	000001ffffffffff
+CapBnd:	000001ffffffffff
+CapAmb:	0000000000000000
+NoNewPrivs:	0
+Seccomp:	2
+Seccomp_filters:	1
+Speculation_Store_Bypass:	thread vulnerable
+SpeculationIndirectBranch:	unknown
+Cpus_allowed:	e7f9f
+Cpus_allowed_list:	0-4,7-14,17-19
+Mems_allowed:	00000000,00000001
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	39
+nonvoluntary_ctxt_switches:	0

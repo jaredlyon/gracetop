@@ -74,6 +74,8 @@ pub struct ProcView {
     pub filter: String,
     /// True while the user is typing the filter (show a cursor).
     pub editing_filter: bool,
+    /// Show process CPU% per core (top style) instead of percent of the whole CPU (config `proc_per_core`).
+    pub per_core: bool,
 }
 
 #[cfg(test)]

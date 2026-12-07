@@ -19,17 +19,17 @@ VmPeak:	  493000 kB
 VmSize:	  427900 kB
 VmLck:	       0 kB
 VmPin:	       0 kB
-VmHWM:	   20536 kB
-VmRSS:	   20536 kB
-RssAnon:	    6104 kB
-RssFile:	   14432 kB
+VmHWM:	   20368 kB
+VmRSS:	   20368 kB
+RssAnon:	    6068 kB
+RssFile:	   14300 kB
 RssShmem:	       0 kB
 VmData:	   46476 kB
 VmStk:	     132 kB
 VmExe:	    3272 kB
 VmLib:	   28008 kB
 VmPTE:	     192 kB
-VmSwap:	       0 kB
+VmSwap:	      36 kB
 HugetlbPages:	       0 kB
 CoreDumping:	0
 THP_enabled:	1
@@ -55,5 +55,5 @@ Cpus_allowed:	fffff
 Cpus_allowed_list:	0-19
 Mems_allowed:	00000000,00000001
 Mems_allowed_list:	0
-voluntary_ctxt_switches:	316686
-nonvoluntary_ctxt_switches:	480
+voluntary_ctxt_switches:	384953
+nonvoluntary_ctxt_switches:	560

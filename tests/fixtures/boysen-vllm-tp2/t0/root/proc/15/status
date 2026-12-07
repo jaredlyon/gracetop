@@ -1,6 +1,6 @@
 Name:	rcu_preempt
 Umask:	0000
-State:	I (idle)
+State:	R (running)
 Tgid:	15
 Ngid:	0
 Pid:	15
@@ -36,5 +36,5 @@ Cpus_allowed:	fffff
 Cpus_allowed_list:	0-19
 Mems_allowed:	00000000,00000001
 Mems_allowed_list:	0
-voluntary_ctxt_switches:	8645917
-nonvoluntary_ctxt_switches:	53
+voluntary_ctxt_switches:	11683863
+nonvoluntary_ctxt_switches:	69
