@@ -1,0 +1,59 @@
+Name:	avahi-daemon
+Umask:	0022
+State:	S (sleeping)
+Tgid:	1925
+Ngid:	0
+Pid:	1925
+PPid:	1758
+TracerPid:	0
+Uid:	116	116	116	116
+Gid:	118	118	118	118
+FDSize:	64
+Groups:	118 
+NStgid:	1925
+NSpid:	1925
+NSpgid:	1758
+NSsid:	1758
+Kthread:	0
+VmPeak:	    8392 kB
+VmSize:	    8392 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	    1520 kB
+VmRSS:	    1520 kB
+RssAnon:	     340 kB
+RssFile:	    1180 kB
+RssShmem:	       0 kB
+VmData:	     308 kB
+VmStk:	     132 kB
+VmExe:	     140 kB
+VmLib:	    6368 kB
+VmPTE:	      56 kB
+VmSwap:	       8 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xffffffffffffff
+Threads:	1
+SigQ:	0/512927
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	0000000000000000
+SigIgn:	0000000000000000
+SigCgt:	0000000000000000
+CapInh:	0000000000000000
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	000001ffffffffff
+CapAmb:	0000000000000000
+NoNewPrivs:	0
+Seccomp:	0
+Seccomp_filters:	0
+Speculation_Store_Bypass:	thread vulnerable
+SpeculationIndirectBranch:	unknown
+Cpus_allowed:	fffff
+Cpus_allowed_list:	0-19
+Mems_allowed:	00000000,00000001
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	3
+nonvoluntary_ctxt_switches:	0

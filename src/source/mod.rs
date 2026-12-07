@@ -1,0 +1,118 @@
+//! Everything gracetop reads goes through `Host` (files, sockets, syscalls) or `GpuSource` (NVML),
+//! so the same collectors run against the live system, a recorded fixture, or a recording wrapper.
+//! Binding contract between modules: change only through the design doc.
+
+use std::io;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::Smart;
+
+pub mod fixture;
+pub mod nvml;
+pub mod real;
+pub mod record;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsStat {
+    pub total_bytes: u64,
+    pub avail_bytes: u64,
+}
+
+/// Read-only view of the host. Paths are absolute ("/proc/meminfo").
+pub trait Host {
+    /// Whole file as UTF-8 (lossy). NotFound / PermissionDenied pass through.
+    fn read(&self, path: &str) -> io::Result<String>;
+    /// Entry names of a directory, sorted ascending.
+    fn list(&self, dir: &str) -> io::Result<Vec<String>>;
+    /// Target of a symlink, e.g. "/proc/123/fd/4" -> "socket:[5555]".
+    fn read_link(&self, path: &str) -> io::Result<String>;
+    fn statvfs(&self, mount: &str) -> io::Result<FsStat>;
+    /// HTTP/1.1 GET http://127.0.0.1:{port}{path}. Returns the body for 2xx, Err otherwise.
+    fn http_get(&self, port: u16, path: &str, timeout: Duration) -> io::Result<String>;
+    /// HTTP GET over /var/run/docker.sock (e.g. "/containers/json"). Err when not accessible.
+    fn docker_get(&self, path: &str) -> io::Result<String>;
+    /// NVMe SMART / health log for a controller ("nvme0"). Needs root.
+    fn nvme_smart(&self, ctrl: &str) -> io::Result<Smart>;
+    fn euid(&self) -> u32;
+    fn page_size(&self) -> u64;
+    /// sysconf(_SC_CLK_TCK)
+    fn clock_ticks(&self) -> u64;
+}
+
+/// NVML clock-event reason bits (nvmlClocksEventReason*).
+pub const THROTTLE_GPU_IDLE: u64 = 0x1;
+pub const THROTTLE_APP_CLOCKS: u64 = 0x2;
+pub const THROTTLE_SW_POWER_CAP: u64 = 0x4;
+pub const THROTTLE_HW_SLOWDOWN: u64 = 0x8;
+pub const THROTTLE_SYNC_BOOST: u64 = 0x10;
+pub const THROTTLE_SW_THERMAL: u64 = 0x20;
+pub const THROTTLE_HW_THERMAL: u64 = 0x40;
+pub const THROTTLE_HW_POWER_BRAKE: u64 = 0x80;
+pub const THROTTLE_DISPLAY_CLOCKS: u64 = 0x100;
+
+/// Bit -> name used in `GpuDevice::throttle_reasons`.
+pub const THROTTLE_NAMES: &[(u64, &str)] = &[
+    (THROTTLE_GPU_IDLE, "gpu_idle"),
+    (THROTTLE_APP_CLOCKS, "app_clocks"),
+    (THROTTLE_SW_POWER_CAP, "sw_power_cap"),
+    (THROTTLE_HW_SLOWDOWN, "hw_slowdown"),
+    (THROTTLE_SYNC_BOOST, "sync_boost"),
+    (THROTTLE_SW_THERMAL, "sw_thermal"),
+    (THROTTLE_HW_THERMAL, "hw_thermal"),
+    (THROTTLE_HW_POWER_BRAKE, "hw_power_brake"),
+    (THROTTLE_DISPLAY_CLOCKS, "display_clocks"),
+];
+
+/// Reasons that mean "work is being slowed" (alert-worthy under load).
+pub const THROTTLE_SLOWDOWN_MASK: u64 = THROTTLE_SW_POWER_CAP
+    | THROTTLE_HW_SLOWDOWN
+    | THROTTLE_SW_THERMAL
+    | THROTTLE_HW_THERMAL
+    | THROTTLE_HW_POWER_BRAKE;
+
+/// One NVML sample. Serialized as `nvml.json` in fixtures.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GpuRaw {
+    pub driver_version: Option<String>,
+    /// e.g. "13.0"
+    pub cuda_version: Option<String>,
+    /// Err(reason) when NVML cannot be loaded/initialised or devices cannot be enumerated.
+    pub devices: Result<Vec<GpuDeviceRaw>, String>,
+}
+
+/// `None` = the call failed or is not supported on this device.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GpuDeviceRaw {
+    pub index: u32,
+    pub name: String,
+    pub uuid: Option<String>,
+    /// None on GB10 (NotSupported): unified memory.
+    pub memory_total_bytes: Option<u64>,
+    pub memory_used_bytes: Option<u64>,
+    pub util_gpu_pct: Option<u32>,
+    pub sm_clock_mhz: Option<u32>,
+    pub sm_clock_max_mhz: Option<u32>,
+    pub temp_c: Option<u32>,
+    pub power_mw: Option<u32>,
+    pub energy_mj: Option<u64>,
+    /// Active clock-event reason bits.
+    pub throttle_reasons: Option<u64>,
+    /// P-state number (0 = P0).
+    pub pstate: Option<u32>,
+    /// Compute + graphics processes; Err(reason) when the query failed.
+    pub processes: Result<Vec<GpuProcRaw>, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GpuProcRaw {
+    pub pid: u32,
+    /// None when NVML reports the size as unavailable.
+    pub used_bytes: Option<u64>,
+    pub graphics: bool,
+}
+
+pub trait GpuSource {
+    fn sample(&mut self) -> GpuRaw;
+}

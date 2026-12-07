@@ -1,0 +1,59 @@
+Name:	bash
+Umask:	0002
+State:	S (sleeping)
+Tgid:	474023
+Ngid:	0
+Pid:	474023
+PPid:	339572
+TracerPid:	0
+Uid:	1000	1000	1000	1000
+Gid:	1000	1000	1000	1000
+FDSize:	256
+Groups:	4 27 29 30 46 100 122 988 1000 1001 
+NStgid:	474023
+NSpid:	474023
+NSpgid:	474023
+NSsid:	474023
+Kthread:	0
+VmPeak:	   27268 kB
+VmSize:	   26988 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	   10284 kB
+VmRSS:	    9864 kB
+RssAnon:	    6508 kB
+RssFile:	    3356 kB
+RssShmem:	       0 kB
+VmData:	    6568 kB
+VmStk:	     132 kB
+VmExe:	    1424 kB
+VmLib:	    1992 kB
+VmPTE:	      68 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xffffffffffffff
+Threads:	1
+SigQ:	0/512927
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	0000000000010000
+SigIgn:	0000000000384004
+SigCgt:	000000004b813efb
+CapInh:	0000000000000000
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	000001ffffffffff
+CapAmb:	0000000000000000
+NoNewPrivs:	0
+Seccomp:	0
+Seccomp_filters:	0
+Speculation_Store_Bypass:	thread vulnerable
+SpeculationIndirectBranch:	unknown
+Cpus_allowed:	fffff
+Cpus_allowed_list:	0-19
+Mems_allowed:	00000000,00000001
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	14
+nonvoluntary_ctxt_switches:	1

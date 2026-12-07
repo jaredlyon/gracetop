@@ -1,0 +1,59 @@
+Name:	dbus-daemon
+Umask:	0022
+State:	S (sleeping)
+Tgid:	1576
+Ngid:	0
+Pid:	1576
+PPid:	1
+TracerPid:	0
+Uid:	101	101	101	101
+Gid:	102	102	102	102
+FDSize:	128
+Groups:	 
+NStgid:	1576
+NSpid:	1576
+NSpgid:	1576
+NSsid:	1576
+Kthread:	0
+VmPeak:	   11152 kB
+VmSize:	   11028 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	    5688 kB
+VmRSS:	    5688 kB
+RssAnon:	    1804 kB
+RssFile:	    3884 kB
+RssShmem:	       0 kB
+VmData:	    2044 kB
+VmStk:	     132 kB
+VmExe:	     208 kB
+VmLib:	    7028 kB
+VmPTE:	      64 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xffffffffffffff
+Threads:	1
+SigQ:	0/512927
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	0000000000000000
+SigIgn:	0000000000001000
+SigCgt:	0000000000004001
+CapInh:	0000000000000000
+CapPrm:	0000000020000000
+CapEff:	0000000020000000
+CapBnd:	000001ffffffffff
+CapAmb:	0000000000000000
+NoNewPrivs:	0
+Seccomp:	0
+Seccomp_filters:	0
+Speculation_Store_Bypass:	thread vulnerable
+SpeculationIndirectBranch:	unknown
+Cpus_allowed:	fffff
+Cpus_allowed_list:	0-19
+Mems_allowed:	00000000,00000001
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	2289751
+nonvoluntary_ctxt_switches:	1870

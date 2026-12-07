@@ -1,0 +1,59 @@
+Name:	dbus-daemon
+Umask:	0022
+State:	S (sleeping)
+Tgid:	6116
+Ngid:	0
+Pid:	6116
+PPid:	5656
+TracerPid:	0
+Uid:	1131173	1131173	1131173	1131173
+Gid:	1131173	1131173	1131173	1131173
+FDSize:	128
+Groups:	 
+NStgid:	6116	282
+NSpid:	6116	282
+NSpgid:	6116	282
+NSsid:	6116	282
+Kthread:	0
+VmPeak:	    9888 kB
+VmSize:	    9888 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	    4660 kB
+VmRSS:	    4660 kB
+RssAnon:	     880 kB
+RssFile:	    3780 kB
+RssShmem:	       0 kB
+VmData:	     904 kB
+VmStk:	     132 kB
+VmExe:	     208 kB
+VmLib:	    7028 kB
+VmPTE:	      56 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xffffffffffffff
+Threads:	1
+SigQ:	0/512927
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	0000000000000000
+SigIgn:	0000000000001000
+SigCgt:	0000000000004001
+CapInh:	0000000000000000
+CapPrm:	0000000020000000
+CapEff:	0000000020000000
+CapBnd:	000001ffffffffff
+CapAmb:	0000000000000000
+NoNewPrivs:	0
+Seccomp:	2
+Seccomp_filters:	1
+Speculation_Store_Bypass:	thread vulnerable
+SpeculationIndirectBranch:	unknown
+Cpus_allowed:	e7f9f
+Cpus_allowed_list:	0-4,7-14,17-19
+Mems_allowed:	00000000,00000001
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	14387
+nonvoluntary_ctxt_switches:	38

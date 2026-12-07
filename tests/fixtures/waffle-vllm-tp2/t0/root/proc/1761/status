@@ -1,0 +1,59 @@
+Name:	dashboard-admin
+Umask:	0022
+State:	S (sleeping)
+Tgid:	1761
+Ngid:	0
+Pid:	1761
+PPid:	1
+TracerPid:	0
+Uid:	0	0	0	0
+Gid:	0	0	0	0
+FDSize:	128
+Groups:	 
+NStgid:	1761
+NSpid:	1761
+NSpgid:	1761
+NSsid:	1761
+Kthread:	0
+VmPeak:	 1973072 kB
+VmSize:	 1973072 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	   13096 kB
+VmRSS:	   11272 kB
+RssAnon:	    4036 kB
+RssFile:	    7236 kB
+RssShmem:	       0 kB
+VmData:	  128728 kB
+VmStk:	     132 kB
+VmExe:	    6512 kB
+VmLib:	    2008 kB
+VmPTE:	     204 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xffffffffffffff
+Threads:	11
+SigQ:	3/512927
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	0000000000000000
+SigIgn:	0000000000000000
+SigCgt:	fffffffd7fc1feff
+CapInh:	0000000000000000
+CapPrm:	000001ffffffffff
+CapEff:	000001ffffffffff
+CapBnd:	000001ffffffffff
+CapAmb:	0000000000000000
+NoNewPrivs:	0
+Seccomp:	0
+Seccomp_filters:	0
+Speculation_Store_Bypass:	thread vulnerable
+SpeculationIndirectBranch:	unknown
+Cpus_allowed:	fffff
+Cpus_allowed_list:	0-19
+Mems_allowed:	00000000,00000001
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	16305
+nonvoluntary_ctxt_switches:	11

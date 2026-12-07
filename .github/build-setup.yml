@@ -1,0 +1,16 @@
+- name: Build native binary and generate archive man page
+  shell: bash
+  env:
+    TARGET: ${{ matrix.targets[0] }}
+  run: |
+    set -euo pipefail
+    case "$TARGET" in
+      aarch64-unknown-linux-gnu) test "$(uname -m)" = aarch64 ;;
+      x86_64-unknown-linux-gnu) test "$(uname -m)" = x86_64 ;;
+      *) echo "Unsupported native target: $TARGET" >&2; exit 1 ;;
+    esac
+    rustup update stable --no-self-update
+    rustup default stable
+    cargo build --locked --profile dist --target "$TARGET"
+    "target/$TARGET/dist/gracetop" --man > target/gracetop.1
+    test -s target/gracetop.1

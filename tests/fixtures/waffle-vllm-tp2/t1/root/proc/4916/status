@@ -1,0 +1,59 @@
+Name:	lxd
+Umask:	0022
+State:	S (sleeping)
+Tgid:	4916
+Ngid:	0
+Pid:	4916
+PPid:	3058
+TracerPid:	0
+Uid:	0	0	0	0
+Gid:	0	0	0	0
+FDSize:	128
+Groups:	 
+NStgid:	4916
+NSpid:	4916
+NSpgid:	3058
+NSsid:	3058
+Kthread:	0
+VmPeak:	 8140772 kB
+VmSize:	 8140772 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	  264496 kB
+VmRSS:	  173308 kB
+RssAnon:	  130804 kB
+RssFile:	   42504 kB
+RssShmem:	       0 kB
+VmData:	  643800 kB
+VmStk:	     132 kB
+VmExe:	   59612 kB
+VmLib:	    6304 kB
+VmPTE:	     908 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xffffffffffffff
+Threads:	36
+SigQ:	3/512927
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	fffffffc1bba3a00
+SigIgn:	0000000000001000
+SigCgt:	fffffffd7fc1eeff
+CapInh:	0000000000000000
+CapPrm:	000001ffffffffff
+CapEff:	000001ffffffffff
+CapBnd:	000001ffffffffff
+CapAmb:	0000000000000000
+NoNewPrivs:	0
+Seccomp:	0
+Seccomp_filters:	0
+Speculation_Store_Bypass:	thread vulnerable
+SpeculationIndirectBranch:	unknown
+Cpus_allowed:	fffff
+Cpus_allowed_list:	0-19
+Mems_allowed:	00000000,00000001
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	140
+nonvoluntary_ctxt_switches:	1

@@ -1,0 +1,134 @@
+name: Release extras
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: release-extras-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.event.workflow_run.head_branch }}
+      RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: Validate the maintainer tag and exact source commit
+        id: tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          object=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object)
+          while [ "$(jq -r .type <<< "$object")" = tag ]; do
+            object=$(gh api "repos/$GH_REPO/git/tags/$(jq -r .sha <<< "$object")" --jq .object)
+          done
+          test "$(jq -r .type <<< "$object")" = commit
+          test "$(jq -r .sha <<< "$object")" = "$RELEASE_SHA"
+          gh release view "$TAG" --json isDraft --jq .isDraft | grep -x false
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  deb:
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 22.04 runners keep the glibc floor at 2.35 so the .deb installs on Ubuntu 22.04 and newer.
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            arch: arm64
+            machine: aarch64
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            arch: amd64
+            machine: x86_64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.validate.outputs.tag }}
+      TARGET: ${{ matrix.target }}
+      DEB_ARCH: ${{ matrix.arch }}
+      MACHINE: ${{ matrix.machine }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - name: Build native Debian package with generated man page
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$MACHINE"
+          rustup update stable --no-self-update
+          rustup default stable
+          cargo install cargo-deb --version 3.8.0 --locked
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "gracetop") | .version')
+          test "$TAG" = "v$version"
+          cargo build --locked --release --target "$TARGET"
+          "target/$TARGET/release/gracetop" --man > target/gracetop.1
+          test -s target/gracetop.1
+          mkdir -p target/debian
+          deb="target/debian/gracetop_${version}_${DEB_ARCH}.deb"
+          cargo deb --no-build --no-strip --target "$TARGET" --output "$deb"
+          test "$(dpkg-deb --field "$deb" Architecture)" = "$DEB_ARCH"
+          dpkg-deb --contents "$deb" | grep -E 'usr/share/man/man1/gracetop\.1(\.gz)?$'
+          gh release upload "$TAG" "$deb" --clobber
+
+  sign:
+    needs: [validate, deb]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.validate.outputs.tag }}
+    steps:
+      - name: Install cosign
+        uses: sigstore/cosign-installer@faadad0cce49287aee09b3a48701e75088a2c6ad # v4.0.0
+        with:
+          cosign-release: v3.1.6
+      - name: Download every release asset and compute combined checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir assets
+          gh release download "$TAG" --dir assets
+          cd assets
+          # Reruns replace signatures rather than hashing their old copies.
+          rm -f SHA256SUMS SHA256SUMS.sigstore.json
+          test -s "gracetop_${TAG#v}_arm64.deb"
+          test -s "gracetop_${TAG#v}_amd64.deb"
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\0' | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS
+          test -s SHA256SUMS
+          sha256sum --check SHA256SUMS
+      - name: Attest Debian packages
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: assets/*.deb
+      - name: Sign, verify and upload combined checksums
+        working-directory: assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+          cosign verify-blob --bundle SHA256SUMS.sigstore.json --certificate-identity-regexp "^https://github.com/${GH_REPO}/\\.github/workflows/release-extras\\.yml@refs/heads/main$" --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
+          gh release upload "$TAG" SHA256SUMS SHA256SUMS.sigstore.json --clobber

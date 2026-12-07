@@ -1,0 +1,59 @@
+Name:	snapd
+Umask:	0022
+State:	S (sleeping)
+Tgid:	1823
+Ngid:	0
+Pid:	1823
+PPid:	1
+TracerPid:	0
+Uid:	0	0	0	0
+Gid:	0	0	0	0
+FDSize:	256
+Groups:	 
+NStgid:	1823
+NSpid:	1823
+NSpgid:	1823
+NSsid:	1823
+Kthread:	0
+VmPeak:	 2593492 kB
+VmSize:	 2593492 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	   45612 kB
+VmRSS:	   37120 kB
+RssAnon:	   17272 kB
+RssFile:	   19848 kB
+RssShmem:	       0 kB
+VmData:	  208196 kB
+VmStk:	     132 kB
+VmExe:	   20308 kB
+VmLib:	    1780 kB
+VmPTE:	     360 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xffffffffffffff
+Threads:	19
+SigQ:	3/512927
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	fffffffc3bba3a00
+SigIgn:	0000000000000000
+SigCgt:	fffffffd7fc1feff
+CapInh:	0000000000000000
+CapPrm:	000001ffffffffff
+CapEff:	000001ffffffffff
+CapBnd:	000001ffffffffff
+CapAmb:	0000000000000000
+NoNewPrivs:	0
+Seccomp:	0
+Seccomp_filters:	0
+Speculation_Store_Bypass:	thread vulnerable
+SpeculationIndirectBranch:	unknown
+Cpus_allowed:	fffff
+Cpus_allowed_list:	0-19
+Mems_allowed:	00000000,00000001
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	274
+nonvoluntary_ctxt_switches:	7
