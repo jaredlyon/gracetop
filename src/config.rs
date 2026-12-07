@@ -75,7 +75,9 @@ impl std::str::FromStr for GraphSymbol {
             "braille" => Ok(GraphSymbol::Braille),
             "block" => Ok(GraphSymbol::Block),
             "tty" => Ok(GraphSymbol::Tty),
-            _ => Err(format!("graph_symbol must be braille, block or tty, not {s:?}")),
+            _ => Err(format!(
+                "graph_symbol must be braille, block or tty, not {s:?}"
+            )),
         }
     }
 }
@@ -88,7 +90,9 @@ impl std::str::FromStr for ColorChoice {
             "truecolor" => Ok(ColorChoice::Truecolor),
             "256" => Ok(ColorChoice::Indexed256),
             "16" => Ok(ColorChoice::Ansi16),
-            _ => Err(format!("color must be auto, truecolor, 256 or 16, not {s:?}")),
+            _ => Err(format!(
+                "color must be auto, truecolor, 256 or 16, not {s:?}"
+            )),
         }
     }
 }

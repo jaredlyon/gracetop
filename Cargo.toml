@@ -43,5 +43,7 @@ Runs without root; unavailable measurements are labelled rather than guessed."""
 assets = [
     ["target/release/gracetop", "usr/bin/", "755"],
     ["README.md", "usr/share/doc/gracetop/", "644"],
+    ["THEMES-NOTICE", "usr/share/doc/gracetop/", "644"],
+    ["LICENSES/*", "usr/share/doc/gracetop/LICENSES/", "644"],
     ["target/gracetop.1", "usr/share/man/man1/", "644"],
 ]

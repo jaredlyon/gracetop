@@ -24,15 +24,6 @@ pub fn bytes(b: u64) -> String {
     unreachable!()
 }
 
-/// Signed bytes, e.g. -3.2 GiB for an overlapping residual.
-pub fn signed_bytes(b: i64) -> String {
-    if b < 0 {
-        format!("-{}", bytes(b.unsigned_abs()))
-    } else {
-        bytes(b as u64)
-    }
-}
-
 /// Bytes per second, e.g. "12.3 MiB/s".
 pub fn rate(bps: f64) -> String {
     format!("{}/s", bytes(bps.max(0.0) as u64))
@@ -95,6 +86,5 @@ mod tests {
         assert_eq!(bytes(1536), "1.5 KiB");
         assert_eq!(bytes(76_437_299_200), "71.2 GiB");
         assert_eq!(bytes(3_435_973_837), "3.2 GiB");
-        assert_eq!(signed_bytes(-3_435_973_837), "-3.2 GiB");
     }
 }
