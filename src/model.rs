@@ -1,7 +1,7 @@
 //! Snapshot model shared by collectors, the TUI and `--json`.
 //! Binding contract between modules: change only through the design doc.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
@@ -407,22 +407,40 @@ pub struct LoadedModel {
     pub size_bytes: u64,
 }
 
-/// Session sparkline history kept by the sampler (not serialized). Newest at back.
+/// Samples kept per series (R20): wide braille graphs show two samples per column.
+pub const HISTORY_CAP: usize = 1000;
+/// Samples kept per process for its 5-cell CPU mini graph.
+pub const PROC_HISTORY_CAP: usize = 10;
+
+/// Session graph history kept by the sampler (not serialized). Newest at back.
+/// Keyed series are pruned each tick to identities present in the snapshot.
 #[derive(Clone, Debug, Default)]
 pub struct History {
     pub cap: usize,
     /// (MemTotal - MemAvailable) / MemTotal, 0-1
     pub mem_used_frac: VecDeque<f64>,
+    /// Ledger segment / MemTotal, 0-1. GPU is pushed only while `gpu_bytes` is Ok.
+    pub mem_gpu_frac: VecDeque<f64>,
+    pub mem_apps_frac: VecDeque<f64>,
+    pub mem_cache_frac: VecDeque<f64>,
+    pub mem_free_frac: VecDeque<f64>,
     /// 0-1, first GPU
     pub gpu_util: VecDeque<f64>,
     /// 0-1
     pub cpu_busy: VecDeque<f64>,
-    /// bytes/s, sum over CX7 links (rx + tx, RDMA when available else netdev)
-    pub fabric_bytes_per_s: VecDeque<f64>,
+    /// Core id -> busy 0-1.
+    pub core_busy: BTreeMap<u32, VecDeque<f64>>,
+    /// bytes/s, sum over up CX7 links (RDMA when Ok, else netdev)
+    pub fabric_rx_bytes_per_s: VecDeque<f64>,
+    pub fabric_tx_bytes_per_s: VecDeque<f64>,
     /// bytes/s, sum over other interfaces (rx + tx)
     pub net_bytes_per_s: VecDeque<f64>,
     /// bytes/s, read + write over block devices
     pub disk_bytes_per_s: VecDeque<f64>,
+    /// (pid, start_ticks) -> cpu_pct / 100 (not clamped; can exceed 1), cap PROC_HISTORY_CAP.
+    pub proc_cpu: BTreeMap<(u32, u64), VecDeque<f64>>,
+    /// Engine port -> generated tokens/s.
+    pub engine_gen_tps: BTreeMap<u16, VecDeque<f64>>,
 }
 
 impl History {

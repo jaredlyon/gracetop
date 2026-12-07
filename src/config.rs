@@ -38,6 +38,59 @@ pub struct Config {
     pub engine_probe_timeout_ms: u64,
     /// How often engines are re-probed (ms).
     pub engine_period_ms: u64,
+    /// "Default" (btop's built-in palette) or a bundled theme name.
+    pub theme: String,
+    pub graph_symbol: GraphSymbol,
+    pub color: ColorChoice,
+}
+
+/// History graph glyphs (btop's graph_symbol).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GraphSymbol {
+    #[default]
+    Braille,
+    Block,
+    Tty,
+}
+
+/// Requested color depth; `Auto` detects from the terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+pub enum ColorChoice {
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "truecolor")]
+    Truecolor,
+    #[serde(rename = "256")]
+    Indexed256,
+    #[serde(rename = "16")]
+    Ansi16,
+}
+
+impl std::str::FromStr for GraphSymbol {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "braille" => Ok(GraphSymbol::Braille),
+            "block" => Ok(GraphSymbol::Block),
+            "tty" => Ok(GraphSymbol::Tty),
+            _ => Err(format!("graph_symbol must be braille, block or tty, not {s:?}")),
+        }
+    }
+}
+
+impl std::str::FromStr for ColorChoice {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "auto" => Ok(ColorChoice::Auto),
+            "truecolor" => Ok(ColorChoice::Truecolor),
+            "256" => Ok(ColorChoice::Indexed256),
+            "16" => Ok(ColorChoice::Ansi16),
+            _ => Err(format!("color must be auto, truecolor, 256 or 16, not {s:?}")),
+        }
+    }
 }
 
 impl Default for Config {
@@ -57,6 +110,9 @@ impl Default for Config {
             engine_ports: Vec::new(),
             engine_probe_timeout_ms: 200,
             engine_period_ms: 5000,
+            theme: "Default".into(),
+            graph_symbol: GraphSymbol::Braille,
+            color: ColorChoice::Auto,
         }
     }
 }
