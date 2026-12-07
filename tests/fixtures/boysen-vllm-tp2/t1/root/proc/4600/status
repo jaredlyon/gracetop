@@ -16,7 +16,7 @@ NSpgid:	0
 NSsid:	0
 Kthread:	1
 Threads:	1
-SigQ:	2/512927
+SigQ:	1/512927
 SigPnd:	0000000000000000
 ShdPnd:	0000000000000000
 SigBlk:	ffffffffffffffff

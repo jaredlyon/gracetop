@@ -1,7 +1,7 @@
 # Metrics and their limits
 
 This describes the collectors and display in `src/model.rs`, `src/collect/`,
-`src/source/{real,nvml}.rs`, `src/sampler.rs`, and `src/ui/panels.rs`.
+`src/source/{real,nvml}.rs`, `src/sampler.rs`, and `src/ui/panels/`.
 Sections follow screen order. Some values are JSON-only or appear only in the
 `t` thermal/SMART overlay. Narrow terminals hide or truncate information; that
 does not remove it from the snapshot.
@@ -21,8 +21,9 @@ does not remove it from the snapshot.
   stores bytes; the TUI uses binary KiB/MiB/GiB/TiB, rounded for display. Rates
   use the same binary units per second. Signed residuals retain their sign.
 - Unless stated otherwise, a counter rate is `(current - previous) / dt`, where
-  `dt` is elapsed seconds between sampler ticks (the recorded interval on
-  replay). No previous counter, a reset/decrease, or missing/nonpositive `dt`
+  `dt` is elapsed seconds between sampler ticks (measured `step_dt_ms` for the
+  current replay step, or `dt_ms` for older fixtures). No previous counter, a
+  reset/decrease, or missing/nonpositive `dt`
   gives `"warming up"`. A readable unchanged counter gives zero.
 - **I/O error text** below means the exact `error.to_string()` returned by the
   operating system or source; it can vary by host and includes permission errors.
@@ -36,7 +37,7 @@ does not remove it from the snapshot.
 | Shown name | JSON path | Source, calculation and units | Missing behavior |
 | --- | --- | --- | --- |
 | JSON schema (JSON-only) | `schema_version` | `model::SCHEMA_VERSION`, currently `1` | Always present. |
-| Sample time (JSON-only) | `taken_unix_ms` | `SystemTime::now()` at tick start, milliseconds since Unix epoch | Pre-epoch clock falls back to `0`; capped to `u64`. This is not each collector's individual read time. |
+| Sample time (JSON-only) | `taken_unix_ms` | Live: `SystemTime::now()` at tick start, milliseconds since Unix epoch. Replay: first sample seeded from wall time, later samples advance a virtual clock by recorded `step_dt_ms` (legacy fallback `dt_ms`), independent of TUI interval or delays | Pre-epoch wall clock falls back to `0`; wall time capped to `u64`, virtual increments saturate. Replay wrap resets the clock and collectors. This is not each collector's individual read time. |
 | Refresh `…ms` | `interval_ms` | Effective configuration/CLI interval, milliseconds | Default `1000`; configured interval must be 100–60000. TUI changes are clamped to that range. Not the measured sampling duration. |
 | Hostname | `header.hostname` | `/proc/sys/kernel/hostname`, trimmed | `"unknown"` if missing/empty. |
 | Model | `header.model` | `/sys/class/dmi/id/product_name`, fallback `product_family`; underscores replaced with spaces | `"not supported"` if neither is readable/nonempty. No serial-number source is used. |
@@ -156,8 +157,8 @@ A PID appearing in both compute and graphics lists is counted once. Any unknown
 size encountered makes that PID's process-row GPU amount unknown; a device's
 known-size sum can still include a known duplicate. Coverage spans all GPUs,
 whereas the RAM ledger GPU term includes only unified devices. The NVML adapter
-requires the compute query to succeed and silently ignores a failed graphics
-query; see Notes for maintainers.
+requires both compute and graphics queries to succeed; either failure discards
+that device's process list and marks coverage incomplete.
 
 ### Headroom, fragmentation, swap and pressure
 
@@ -166,12 +167,12 @@ query; see Notes for maintainers.
 | `available` | `memory.available_bytes` | `/proc/meminfo` MemAvailable ×1024 | Missing/invalid/overflow → `"not supported"`; file failure → I/O error text. |
 | `large free blocks (≥…)` amount | `memory.large_free_bytes` | `/proc/buddyinfo`: sum over every node/zone and orders >= 10 of `count[order] × page_size × 2^order`, bytes | Empty/malformed/incomplete orders or arithmetic overflow → `"not supported"`; read failure → I/O error text. |
 | `≥…` block size | `memory.large_block_bytes` | `sysconf(_SC_PAGESIZE) × 2^10` bytes (4 MiB for 4 KiB pages) | Plain number; multiplication overflow → `0`. |
-| `lowest this session` | `memory.lowest_available.bytes`, `memory.lowest_available.at_unix_ms` | Minimum successfully read MemAvailable since collector start; timestamp of the first sample reaching that minimum, milliseconds since Unix epoch | Whole object `"not supported"` until first valid reading. Retains an earlier minimum through read failures. Display time is local HH:MM:SS (`n/a` if time conversion fails). |
+| `lowest this session` | `memory.lowest_available.bytes`, `memory.lowest_available.at_unix_ms` | Minimum successfully read MemAvailable since collector start; timestamp of the first sample reaching that minimum, milliseconds since Unix epoch | Whole object `"not supported"` until first valid reading. Retains an earlier minimum through read failures. Local HH:MM:SS when it fits, HH:MM at narrower widths (`n/a` on conversion failure); the optional low-water field can be omitted if space runs out. Replay uses the virtual sample clock. |
 | `swap used/total` | `memory.swap_used_bytes`, `memory.swap_total_bytes` | `B(SwapTotal) − B(SwapFree)` with saturating subtraction; total = `B(SwapTotal)` | Missing fields count as zero. Swap is never added to available or ledger free. |
 | `PSI some …%` | `memory.pressure.some_avg10` | `/proc/pressure/memory` `some avg10`, percent over the kernel's 10-second window | Missing/invalid/nonfinite/outside 0–100 → `"not supported"`; read failure → I/O error text. |
 | `full …%` | `memory.pressure.full_avg10` | Same file, `full avg10`, percent | Same as some. |
 | `swap in` / `out` | `memory.pressure.swap_in_bytes_per_s`, `memory.pressure.swap_out_bytes_per_s` | `/proc/vmstat` delta `pswpin` / `pswpout` × page size / dt, bytes/s | Missing counter → `"not supported"`; rate unavailable → `"warming up"`; file failure → I/O error text. |
-| `major faults …/s` | `memory.pressure.major_faults_per_s` | `/proc/vmstat` delta `pgmajfault` / dt, faults/s | Same missing/rate/read behavior as swap. |
+| Major faults (JSON-only) | `memory.pressure.major_faults_per_s` | `/proc/vmstat` delta `pgmajfault` / dt, faults/s | Same missing/rate/read behavior as swap. |
 | `OOM kills` (shown only >0) | `memory.pressure.oom_kills_since_start` | `/proc/vmstat` `oom_kill` minus first successfully parsed baseline | Missing counter or counter below baseline → `"not supported"`; file failure → I/O error text. Zero at first successful baseline, not an all-time zero. |
 | Memory border/alert level | `memory.level` | First matching rule in Alerts and thresholds | `ok` if no rule matches, including when measurements needed for a rule are unavailable. |
 
@@ -210,8 +211,8 @@ become `"not supported"`.
 | --- | --- | --- | --- |
 | `GPU{i}` | `D.index` | `device_by_index(index)` enumeration index | No per-field unavailable state. Not a permanent hardware identity. |
 | Device name | `D.name` | `Device::name()` | Fallback `"NVIDIA GPU"`. |
-| `unified` | `D.unified` | `Device::memory_info()` did not produce a total | Boolean; infers UMA from absence of total, not an independent architecture probe. |
-| `VRAM used/total` | `D.vram_used_bytes`, `D.vram_total_bytes` | `Device::memory_info().used`, `.total`, bytes | Both `"unified memory"` when no total; otherwise missing field → `"not supported"`. Dedicated VRAM only; not GB10 system RAM. Gauge = used/total clamped to 0–1 for drawing. |
+| `unified` | `D.unified` | `Device::memory_info()` returned `NotSupported` (no total and no other memory-query error in the raw source) | Boolean; unsupported framebuffer reporting is treated as UMA, not an independent architecture probe. Other memory-query errors do not imply UMA. |
+| `VRAM used/total` (text, not a gauge) | `D.vram_used_bytes`, `D.vram_total_bytes` | `Device::memory_info().used`, `.total`, bytes | Both `"unified memory"` for UMA; other query failures retain NVML error text; otherwise missing field → `"not supported"`. Dedicated VRAM only; not GB10 system RAM. |
 | Utilization `%` | `D.util_pct` | `Device::utilization_rates().gpu`, percent | `"not supported"` if unavailable. GPU activity, not occupancy, memory fullness, or throughput. |
 | Current/max `MHz` | `D.sm_clock_mhz`, `D.sm_clock_max_mhz` | `Device::clock_info(Clock::SM)`, `max_clock_info(Clock::SM)`, MHz | `"not supported"`. Max is the reported maximum, not a promise of sustained clocks. |
 | `P…` | `D.pstate` | `Device::performance_state()`, P0–P15 mapped to integers 0–15 | Unknown/failed → `"not supported"`. Not a utilization percentage. |
@@ -219,7 +220,7 @@ become `"not supported"`.
 | `GPU … W` | `D.power_w` | `Device::power_usage()` milliwatts /1000 | `"not supported"`. **GPU-only, not total system/wall power.** |
 | Energy (JSON-only) | `D.energy_j` | `Device::total_energy_consumption()` millijoules /1000 | `"not supported"`. Joules since driver load, not since gracetop started and not a system energy meter. |
 | Clock-event names | `D.throttle_reasons` | `Device::current_throttle_reasons().bits()` decoded using `source::THROTTLE_NAMES`; unknown bits each become `0x…` | `"not supported"`; no active reasons → `[]`. `gpu_idle` is hidden from the normal details line. A reason alone is not an alert; see thresholds. |
-| `alloc` | `D.alloc_bytes` | `running_compute_processes()` plus a successful `running_graphics_processes()` result; per PID maximum known size within device, summed, bytes | Compute query error → NVML error text; unknown sizes are omitted from sum; empty successful list → `0`. Not all device memory, reserved memory, or exclusive physical ownership. |
+| `alloc` | `D.alloc_bytes` | Successful `running_compute_processes()` and `running_graphics_processes()` results; per PID maximum known size within device, summed, bytes | Either query error → NVML error text; unknown sizes are omitted from sum; empty successful list → `0`. Not all device memory, reserved memory, or exclusive physical ownership. |
 
 Power rails shown alongside GPU power are `thermal.power_rails[]`, not NVML
 measurements. Their sources and labels are in Thermal below. Do not add them to
@@ -227,9 +228,15 @@ GPU power without knowing whether rails overlap.
 
 ## CPU
 
+The CPU box shows cluster labels and per-core histories, with a blank line
+between groups (X925/A725 on GB10) when a spare row permits. It drops that gap
+when short; at least two remaining rows hold a total-CPU history graph using the
+CPU gradient and configured graph symbols. Compact layouts replace core rows
+with cluster meters.
+
 | Shown name | JSON path | Source / formula / units | Unavailability / limits |
 | --- | --- | --- | --- |
-| `CPU …%` | `cpu.total_pct` | Aggregate `cpu` line of `/proc/stat`: busy = user+nice+system+irq+softirq+steal; total = busy+idle+iowait; 100×delta busy/delta total | Read failure → I/O error text; missing aggregate → `"not supported"`; first delta/reset/zero delta/invalid delta → `"warming up"`. This is 0–100% of all CPUs, unlike process CPU%. |
+| `CPU …%` | `cpu.total_pct` | Aggregate `cpu` line of `/proc/stat`: busy = user+nice+system+irq+softirq+steal; total = busy+idle+iowait; 100×delta busy/delta total | Read failure → I/O error text; missing aggregate → `"not supported"`; first delta/reset/zero delta/invalid delta → `"warming up"`. This is 0–100% of all CPUs; process JSON uses a per-core scale, while process TUI defaults to the whole-CPU scale. |
 | `C{id}` | `cpu.cores[].id` | Numeric suffix of `cpuN` in `/proc/stat` | Missing/malformed core line omitted. |
 | Core kind (JSON, cluster label) | `cpu.cores[].kind`, `cpu.clusters[].kind` | `/sys/devices/system/cpu/cpu{id}/regs/identification/midr_el1`: `(MIDR >> 4) & 0xfff`; 0xd85 → X925; 0xd87 → A725; otherwise `part 0xNNN` | Missing/invalid MIDR → `cpu`. Core numbers are not used to infer kind. |
 | Per-core bar `%` | `cpu.cores[].busy_pct` | Same `/proc/stat` delta formula, per `cpuN` | `"warming up"` until valid delta. Five display cells round and clamp the known percent to 0–100. |
@@ -272,6 +279,12 @@ netdev-only zero to conclude the fabric is idle. Counter rates are local
 interface observations, not application payload goodput. Other-interface totals
 can count tunnel traffic alongside underlying traffic.
 
+The NET text shows both `rdma` and `eth` RX/TX rates at inner widths ≥44 cells.
+Narrower views select RDMA independently for RX and TX when known, otherwise
+netdev. Source labels identify mixed directions; a shared label can be dropped
+when space is tight. Rows can expand onto two lines when height permits.
+JSON retains both domains regardless of the selected text or graph view.
+
 ## Disk
 
 Whole disks are selected from `/proc/diskstats`: `nvme<digits>n<digits>`,
@@ -284,7 +297,7 @@ can leave `disk.devices` empty; absence is not zero I/O.
 | Disk name | `disk.devices[].name` | `/proc/diskstats` field 3 | Malformed/unsupported rows omitted. |
 | `r` / `w` | `disk.devices[].read_bytes_per_s`, `.write_bytes_per_s` | Whitespace-split fields at indices 5 and 9 (zero-based), sectors read/written ×512, then counter delta /dt | `"warming up"` until valid delta. Malformed/overflowing sector counts omit device. Sector accounting always uses 512 bytes, not device logical block size. Not IOPS or latency. |
 | Disk `°C` | `disk.devices[].temp_c` | NVMe controller from disk name; `/sys/class/hwmon/{hwmon}/temp1_input` /1000 when `name=nvme` and `device` symlink basename equals controller; fallback `/sys/class/nvme/{ctrl}/{hwmon*}/temp1_input` | No readable matching value, or non-NVMe → `"not supported"`. |
-| Filesystem mount | `disk.filesystems[].mount` | `/proc/mounts`, one entry per distinct device for ext4/xfs/btrfs/zfs/f2fs/vfat/exfat; standard mount escapes decoded | Failed `statvfs` omits row; sorted by mount; normal panel shows first only. |
+| Filesystem mount | `disk.filesystems[].mount` | `/proc/mounts`, one entry per distinct device for ext4/xfs/btrfs/zfs/f2fs/vfat/exfat; standard mount escapes decoded | Failed `statvfs` omits row; sorted by mount; normal panel shows as many filesystems as fit after disk rows. |
 | Filesystem total | `disk.filesystems[].total_bytes` | `statvfs(mount).f_blocks × f_frsize`, saturating multiplication, bytes | Whole row omitted on failure. |
 | Filesystem available (JSON); displayed `used/total` | `disk.filesystems[].avail_bytes` | `statvfs(mount).f_bavail × f_frsize`, saturating multiplication; display used = saturating total−available | Available to unprivileged users, not all free blocks. Displayed “used” includes reserved/unavailable space; not sum of file lengths. |
 | `io PSI …%` | `disk.io_pressure_some_avg10` | `/proc/pressure/io` `some avg10`, percent | Missing/invalid/nonfinite/negative → `"not supported"` (no upper-bound check here). Stall time, not disk utilization or transfer rate. |
@@ -329,34 +342,38 @@ Endpoints are **GET `http://127.0.0.1:{port}` only**. Identification tries
 `models` array), then `/system_stats` (ComfyUI `system` property). Known kinds
 use their appropriate endpoint on later probes. Default and configured ports
 are supplemented by listening sockets linked from GPU processes' `/proc/{pid}/fd`
-to `/proc/net/tcp{,6}` (`0A` state) and TCP `PublicPort` mappings in Docker
-`GET /containers/json` over `/var/run/docker.sock`.
+(or another process in the same container) to `/proc/net/tcp{,6}` (`0A` state,
+wildcard or loopback bindings) and wildcard/loopback TCP `PublicPort` mappings
+in Docker `GET /containers/json` over `/var/run/docker.sock`.
 
 Defaults: probes every 5000 ms, per HTTP request timeout 200 ms, total HTTP
 probe-loop budget 400 ms. A timed-out port backs off for 60 seconds; refused
 ports are retried next period. Docker discovery is separate from that HTTP loop
 and can have its own one-second socket deadline. Engines are cached between
-probes; exhausting the loop budget can retain old, unprobed results. A failed
-probe generally removes its row rather than returning an unavailable engine.
+probes; exhausting the loop budget can retain old, unprobed results for fewer
+than three probe periods. Three consecutive unprobed periods expire a cached
+engine; probe order rotates to avoid starving later ports. A failed probe
+generally removes its row rather than returning an unavailable engine.
 An absent row does not prove no engine runs.
 
 In the table `E` means `engines[]`. Prometheus metrics come from `/metrics`.
-Gauges use the **maximum** across label sets, counters the **sum**. Alternate
-names are tried in the listed order, first present name wins. Invalid/nonfinite
-samples are skipped. Counts are gauge values cast to `u32`; KV fractions are
-multiplied by 100 without clamping. Model selection is the first parsed
-`model_name` label, not a per-model breakdown.
+Running/waiting gauges are **summed** across labelled engine series; KV uses the
+**maximum**. Token rates sum deltas of matching labelled counter series.
+Alternate names are tried in the listed order, first present name wins.
+Invalid/nonfinite samples are skipped. Counts are gauge sums cast to `u32`;
+KV fractions are multiplied by 100 without clamping. Model selection is the
+first parsed `model_name` label, not a per-model breakdown.
 
 | Shown name | JSON path | Source / formula / units | Unavailability / limits |
 | --- | --- | --- | --- |
 | Engine kind | `E.kind` | Endpoint identification above; vllm, sglang, llamacpp, trtllm, ollama, comfyui | Failed discovery → no row. Heuristic, not executable verification. |
 | `kind:port` | `E.port` | Probed TCP port number | Always present per row; not a process ID. |
 | Model | `E.model` | Prometheus `model_name` label | `null` if absent or for Ollama/ComfyUI. Multiple labelled models are not separate rows. |
-| `run` / `wait` | `E.running`, `E.waiting` | Per-engine gauges listed below; ComfyUI `/queue` lengths `queue_running`, `queue_pending` | Missing gauge/invalid queue → `"not supported"`; Ollama always unsupported. Loaded models are not running requests. |
-| `KV …%` | `E.kv_cache_pct` | Per-engine fraction gauge below ×100, percent | Missing → `"not supported"`; Ollama/ComfyUI unsupported. Not total GPU memory usage. |
-| `prompt … tok/s`, `gen … tok/s` | `E.prompt_tokens_per_s`, `E.gen_tokens_per_s` | Delta of per-engine summed counters below ×1000 / elapsed milliseconds between probes | Missing counter → `"not supported"`; first probe/reset/nonpositive elapsed → `"warming up"`. These average between probes, not sampler ticks or per-request latency. |
+| `run` / `wait` | `E.running`, `E.waiting` | Sum of each selected running/waiting gauge across label sets; ComfyUI `/queue` lengths `queue_running`, `queue_pending` | Missing gauge/invalid queue → `"not supported"`; Ollama always unsupported. Loaded models are not running requests. |
+| `KV …%` | `E.kv_cache_pct` | Maximum of the selected fraction gauge across label sets ×100, percent | Missing → `"not supported"`; Ollama/ComfyUI unsupported. Not total GPU memory usage. |
+| `… tok/s` (generation); prompt throughput (JSON-only) | `E.prompt_tokens_per_s`, `E.gen_tokens_per_s` | Sum of per-series counter deltas below ×1000 / elapsed milliseconds between probes | Missing counter → `"not supported"`; first probe, changed series/kind/model, any series reset, or nonpositive elapsed → `"warming up"`. These average between probes, not sampler ticks or per-request latency. |
 | `loaded: name size` / `idle` | `E.loaded_models[].name`, `.size_bytes` | Ollama `/api/ps` `models[].name`, `models[].size`, bytes | Missing name/size omits item. Empty models is a detected idle Ollama, not an absent endpoint; `size_vram` is not used. Other kinds return empty list. |
-| Owner PID (JSON-only) | `E.pid` | GPU-process listening-socket owner; otherwise Docker-public-port matching GPU process with largest known GPU bytes; otherwise largest known GPU process tagged with same kind | `null` without an association; the last heuristic is not proof of socket ownership. |
+| Owner PID (JSON-only) | `E.pid` | Listening-socket association to a GPU process (directly or through a process in the same container); otherwise Docker-public-port matching GPU process with largest known GPU bytes; otherwise any process tagged with the same engine kind, preferring known/larger GPU allocation, then lower PID | `null` without an association; a CPU-only tagged process can be selected by the final fallback, which is not proof of socket ownership. |
 | `[container]` | `E.container` | Associated process container name, fallback 12-character ID | `null` without associated container; Docker naming requires socket access. |
 
 ### Exact Prometheus metric names
@@ -391,7 +408,7 @@ In this table `P` means `processes[]`.
 | `USER` | `P.user` | `/proc/{pid}/status` first Uid (real UID); name lookup in `/etc/passwd` cached for 60 seconds | Unknown UID → numeric string; missing/hidden → `?`. |
 | `NAME` | `P.name` | `/proc/{pid}/stat` comm between first `(` and last `)` | `(not visible)` for retained inaccessible GPU process. Not full executable path. |
 | `CMD` | `P.cmd` | `/proc/{pid}/cmdline`, NUL-separated arguments joined by spaces and trimmed | Empty string if unreadable. Can contain private arguments in live JSON; recording redaction is a separate operation. |
-| `CPU%` | `P.cpu_pct` | Delta stat fields 14+15 / `sysconf(_SC_CLK_TCK)` /dt ×100, keyed by (PID,start_ticks) | No valid delta or zero clock ticks → `"warming up"` if row visible; otherwise `"not visible"` when no rate can be calculated. Can exceed 100% across threads/cores. |
+| `CPU%` | `P.cpu_pct` | JSON: delta stat fields 14+15 / `sysconf(_SC_CLK_TCK)` /dt ×100, keyed by (PID,start_ticks). TUI: this value divided by online core count by default (minimum divisor 1); `proc_per_core = true` or `--proc-per-core` leaves it per-core | No valid delta or zero clock ticks → `"warming up"` if row visible; otherwise `"not visible"` when no rate can be calculated. JSON is always per-core and can exceed 100% across threads/cores. TUI mini graphs use the same selected scale as its CPU% column. |
 | `RSS` | `P.rss_bytes` | `/proc/{pid}/status` `VmRSS` ×1024, saturating multiply | Missing VmRSS or inaccessible retained row → `0`, not an unavailable object. Includes shared resident host pages. |
 | Anon RSS (hint input, JSON-only) | `P.anon_bytes` | `/proc/{pid}/status` `RssAnon` ×1024, saturating multiply | Missing/inaccessible → `0`. Not NVML allocation size or total model size. |
 | `GPU` | `P.gpu_bytes` | NVML per-process allocation map: maximum within a device, sum across devices | No reported GPU association → `null` (blank cell); any encountered unknown size → `{"unavailable":"size unavailable"}`. Failed queries can hide associations entirely. |
@@ -418,8 +435,8 @@ reused PID does not inherit another process's peak when start_ticks is readable.
 
 `History` is in-memory only, capped at `cap = 1000` samples per series, newest at
 the back; per-process CPU histories keep 10 samples. Keyed histories are pruned
-when their core id, process identity (PID plus start ticks) or engine port leaves
-the snapshot. No JSON paths exist for these fields.
+when their core id, process identity (PID plus start ticks) or engine identity
+(port plus kind) leaves the snapshot. No JSON paths exist for these fields.
 
 | History field | Source / formula | Missing behavior and meaning |
 | --- | --- | --- |
@@ -432,12 +449,13 @@ the snapshot. No JSON paths exist for these fields.
 | `net_bytes_per_s` | Sum known RX+TX over `net.other[]` | Same partial/skip behavior; tunnel double counting is possible. |
 | `disk_bytes_per_s` | Sum known reads+writes over selected block devices | Same partial/skip behavior. |
 | `proc_cpu[(pid, start_ticks)]` | Process `cpu_pct /100`, not clamped (may exceed 1) | Skip unknown values; retain at most 10 samples, prune absent identities. |
-| `engine_gen_tps[port]` | Engine `gen_tokens_per_s` | Skip unknown values; prune absent ports. |
+| `engine_gen_tps[(port, kind)]` | Engine `gen_tokens_per_s` | Skip unknown values; prune absent identities. |
 
 History graphs use btop-style braille (two samples per cell), block or tty symbols.
 Fraction graphs clamp values to 0–1 for rendering; rate graphs scale to the visible
-window's maximum. Process CPU mini graphs clamp to 1 and lift fractions in
-0.001–0.05 to 0.05 so low activity remains visible. Unknown samples are skipped
+window's maximum. Process CPU mini graphs divide by online core count unless
+per-core display is enabled, then clamp to 1 and lift fractions in 0.001–0.05 to
+0.05 so low activity remains visible. Unknown samples are skipped
 rather than shown as zero, so adjacent points need not be equally spaced in time.
 Histories and process peaks are not persisted.
 
@@ -487,11 +505,11 @@ recorded here rather than presenting intended behavior as shipped:
   fields default to zero, and failed discovery often produces an empty list.
   These cases are documented above; `ok` panel level does not establish health.
 - `GpuCoverage` model comments call its counts process entries; the collector
-  counts distinct PIDs across devices. A failed graphics query is ignored by the
-  NVML adapter, so `complete` cannot certify successful graphics enumeration.
-- Missing NVML `memory_info()` total is treated as unified memory regardless of
-  why the query failed. The inference is suitable for the observed GB10 behavior
-  but is not a positive UMA-capability check.
+  counts distinct PIDs across devices. Either compute or graphics query failure
+  discards that device's process list and makes coverage incomplete.
+- Unsupported NVML framebuffer reporting is treated as unified memory; other
+  memory-query errors remain unavailable rather than implying UMA. This is not
+  a positive UMA-capability check.
 - The design's cache formula is ordinary signed arithmetic. The implementation
   uses saturating unsigned additions and subtraction; only unaccounted is signed
   and never clamped. Negative residual bars rescale positive terms, rather than
@@ -505,8 +523,9 @@ recorded here rather than presenting intended behavior as shipped:
   only. `NetLink.errors` comments mention RDMA errors; code sums only netdev
   rx_errors and tx_errors.
 - Other-network throughput history is plotted when no CX7 links are present.
-  Aggregate CPU, memory-used and disk-rate histories remain collected but are
-  not plotted; memory-ledger, per-core, fabric and engine histories are plotted.
+  Memory-used and disk-rate histories remain collected but are not plotted;
+  aggregate CPU history is plotted with at least two spare CPU-box rows.
+  Memory-ledger, per-core, fabric and engine histories are also plotted.
 - The thermal critical point is discovered, not hardcoded, and the same minimum
   is compared with every collected sensor, including hwmon temperatures.
 - SMART media_errors reads only the low 64 bits of the NVMe counter; the model

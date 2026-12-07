@@ -16,15 +16,15 @@ NSpgid:	1982889	5656
 NSsid:	1982889	5656
 Kthread:	0
 VmPeak:	   71784 kB
-VmSize:	   65248 kB
+VmSize:	   65124 kB
 VmLck:	       0 kB
 VmPin:	       0 kB
-VmHWM:	   17344 kB
-VmRSS:	   17344 kB
-RssAnon:	    1976 kB
-RssFile:	   15368 kB
+VmHWM:	   17220 kB
+VmRSS:	   14956 kB
+RssAnon:	    1980 kB
+RssFile:	   12976 kB
 RssShmem:	       0 kB
-VmData:	   40576 kB
+VmData:	   40452 kB
 VmStk:	     132 kB
 VmExe:	   24308 kB
 VmLib:	       8 kB

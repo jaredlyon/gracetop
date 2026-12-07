@@ -19,10 +19,10 @@ VmPeak:	  393500 kB
 VmSize:	  328620 kB
 VmLck:	       0 kB
 VmPin:	       0 kB
-VmHWM:	    8556 kB
-VmRSS:	    8556 kB
-RssAnon:	    1724 kB
-RssFile:	    6832 kB
+VmHWM:	    8344 kB
+VmRSS:	    8344 kB
+RssAnon:	    1728 kB
+RssFile:	    6616 kB
 RssShmem:	       0 kB
 VmData:	   34440 kB
 VmStk:	     132 kB
@@ -55,5 +55,5 @@ Cpus_allowed:	fffff
 Cpus_allowed_list:	0-19
 Mems_allowed:	00000000,00000001
 Mems_allowed_list:	0
-voluntary_ctxt_switches:	3021
+voluntary_ctxt_switches:	3333
 nonvoluntary_ctxt_switches:	17

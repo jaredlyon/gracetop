@@ -10,6 +10,16 @@ GB10 shares one physical memory pool between CPU and GPU. A single “used” nu
 cannot tell you who holds it. gracetop reconciles the pool into a ledger and keeps
 what it cannot account for visible, rather than calling the remainder “CPU” or “OS”.
 
+## Screenshots
+
+![gracetop default theme at 200×55](docs/screenshots/default-200x55.png)
+
+![gracetop default theme at 120×40](docs/screenshots/default-120x40.png)
+
+Default theme replaying a redacted recording from a DGX Spark running a 2-node
+vLLM benchmark. The hostname appears as `gracetop-host` because recordings are
+redacted by default.
+
 ```text
 gracetop · spark · NVIDIA DGX Spark · 1.0s
 ╭─┐mem┌─────────────────────────────────────┐121.7G unified┌─╮
@@ -40,9 +50,19 @@ A negative residual is shown as overlap, never hidden. MemAvailable is a separat
 headroom estimate, **not** another segment of the bar.
 
 One screen also shows GPU utilization/clocks/power and throttle observations,
-MIDR-identified CPU clusters, CX7 netdev **and RDMA** throughput, disk/filesystem
-usage, thermals, inference engines and processes sorted by RSS + GPU allocation.
+MIDR-identified CPU clusters, CX7 throughput, disk/filesystem usage, thermals,
+inference engines and processes sorted by RSS + GPU allocation. The NET box
+shows RDMA and netdev (`eth`) rates separately when wide enough; narrower views
+prefer RDMA per direction, falling back to netdev, with source labels when space
+permits. JSON exposes both counter domains independently.
 No root required. Missing NVML does not disable the host panels.
+
+The CPU box separates the X925/A725 groups with a blank line when space permits,
+and uses at least two remaining rows for a total-CPU history graph. Process CPU%
+and mini graphs default to a share of the whole CPU: per-core usage divided by
+the online core count. Use `--proc-per-core` or `proc_per_core = true` in config
+for top-style per-core percentages (one busy core = 100%). JSON
+`processes[].cpu_pct` always stays per-core, regardless of that display setting.
 
 ## Install
 
@@ -79,6 +99,7 @@ gracetop --theme nord
 gracetop --list-themes
 gracetop --color 256
 gracetop --tty
+gracetop --proc-per-core
 gracetop --json
 gracetop --record ./spark-fixture --steps 2
 gracetop --replay ./spark-fixture
@@ -88,9 +109,11 @@ gracetop --version
 ```
 
 `--json` takes two samples one interval apart and prints the second as a single
-JSON document. It contains `schema_version`; metric keys carry units. Unknowns
-are `{"unavailable":"reason"}`, not invented zeros. Inspect [METRICS.md](METRICS.md)
-for each number's source and limits.
+JSON document. It contains `schema_version`; metric keys carry units.
+Measurements represented by `Val<T>` support `{"unavailable":"reason"}`.
+Some numeric fields use zero fallbacks and discovery can return empty lists;
+see [METRICS.md](METRICS.md#reading-the-tables) for these exceptions and each
+number's source and limits.
 
 | Key | Action |
 | --- | --- |
@@ -101,6 +124,9 @@ for each number's source and limits.
 | `Esc` | Clear filter / close overlay |
 | `t` | Toggle full thermal and SMART details |
 | `h`, `?` | Toggle help and memory legend |
+| `↑`, `↓` | Scroll the open help or thermal/SMART overlay one line |
+| `PgUp`, `PgDn` | Scroll the open overlay one page |
+| `Home`, `End` | Jump to the start/end of the open overlay |
 | `+`, `=` | Double the interval (slower) |
 | `-` | Halve the interval (faster) |
 
@@ -122,9 +148,11 @@ mem_warn_available_frac = 0.10
 theme = "Default"
 color = "auto"
 graph_symbol = "braille"
+proc_per_core = false
 ```
 
 CLI `--interval`, `--theme` and `--color` override their configured values.
+`--proc-per-core` enables per-core process CPU display even if config disables it.
 
 ### Themes and terminal rendering
 
@@ -151,17 +179,36 @@ gracetop --record ./spark-fixture --steps 2
 gracetop --replay ./spark-fixture --json
 ```
 
-Recording refuses a non-empty output directory. By default it redacts hostnames,
-non-loopback IPv4 addresses, MAC addresses, usernames, command-line arguments and
-GPU UUIDs, and prints what it removed. Serial-number files are never read.
+Recording refuses a non-empty output directory or a symlink in the fixture path.
+An existing output directory must be owned by your effective user and must not
+be world-writable; group-write is allowed only for your own effective group.
+New directories are created with mode `0700`.
+
+Default redaction replaces the local hostname and aliases from `/etc/hosts`,
+non-loopback/non-unspecified IPv4 and IPv6 addresses (including hexadecimal
+addresses in `/proc/net/tcp{,6}`), MAC addresses, and GPU UUIDs, including UUIDs
+embedded in text. Usernames found in `/etc/passwd` with UID ≥1000, except UID
+65534 (`nobody`), are replaced at word boundaries, including short names;
+passwd home-directory and GECOS fields are removed. Process command lines retain
+only the executable basename, including when setproctitle embeds arguments in
+the first field. Only socket targets are retained from process fd links.
+Cgroup paths retain only recognized container-ID components (or `/` without one).
+ComfyUI bodies retain only the system marker and queue lengths, not prompts or
+arguments. Recording prints the categories it removed; serial-number files are
+never read.
 **Inspect recordings before publishing:** redaction is not a general-purpose
 secret detector. Use `--no-redact` only when you deliberately want private raw
 fixtures. `--steps` and `--no-redact` require `--record`.
 
-Replay cycles recorded steps, uses their recorded counter interval, and performs
-no live host, NVML or endpoint reads. Graph histories keep up to 1000 samples
-per series (10 per process); histories and process peaks are in memory only.
-Neither normal TUI mode nor JSON mode writes a history file.
+Replay cycles recorded steps and performs no live host, NVML or endpoint reads.
+Fixture reads reject symlinks and non-regular files and cap each file at 64 MiB.
+Recordings store measured tick-to-tick intervals in `meta.json`'s `step_dt_ms`;
+replay uses these for counter rates and a virtual sample clock, falling back to
+`dt_ms` for older fixtures. Changing the TUI refresh interval does not change
+that recorded timebase. Wrapping to the first step resets collector state and
+histories. Graph histories keep up to 1000 samples per series (10 per process);
+histories and process peaks are in memory only. Neither normal TUI mode nor JSON
+mode writes a history file.
 
 ## What gracetop does not claim
 

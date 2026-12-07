@@ -39,6 +39,10 @@ pub trait Host {
     fn page_size(&self) -> u64;
     /// sysconf(_SC_CLK_TCK)
     fn clock_ticks(&self) -> u64;
+    /// First persistence error of a recording wrapper (taken once); always None for live/fixture hosts.
+    fn take_error(&self) -> Option<io::Error> {
+        None
+    }
 }
 
 /// NVML clock-event reason bits (nvmlClocksEventReason*).
@@ -91,6 +95,9 @@ pub struct GpuDeviceRaw {
     /// None on GB10 (NotSupported): unified memory.
     pub memory_total_bytes: Option<u64>,
     pub memory_used_bytes: Option<u64>,
+    /// `memory_info()` failed with something other than NotSupported (so the GPU is NOT assumed unified).
+    #[serde(default)]
+    pub memory_error: Option<String>,
     pub util_gpu_pct: Option<u32>,
     pub sm_clock_mhz: Option<u32>,
     pub sm_clock_max_mhz: Option<u32>,
@@ -115,4 +122,8 @@ pub struct GpuProcRaw {
 
 pub trait GpuSource {
     fn sample(&mut self) -> GpuRaw;
+    /// First persistence error of a recording wrapper (taken once); always None otherwise.
+    fn take_error(&mut self) -> Option<std::io::Error> {
+        None
+    }
 }

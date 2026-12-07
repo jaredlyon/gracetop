@@ -217,6 +217,7 @@ mod tests {
                     page_size: 4096,
                     clock_ticks: 100,
                     redacted: true,
+                    step_dt_ms: Vec::new(),
                 },
             )
             .unwrap();

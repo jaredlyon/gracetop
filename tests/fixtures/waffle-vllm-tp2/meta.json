@@ -4,5 +4,9 @@
   "euid": 1000,
   "page_size": 4096,
   "clock_ticks": 100,
-  "redacted": true
+  "redacted": true,
+  "step_dt_ms": [
+    0,
+    2299
+  ]
 }

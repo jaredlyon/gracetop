@@ -164,7 +164,9 @@ fn network_lines(net: &Net, width: u16, height: u16, t: &Theme) -> Vec<Line<'sta
         .collect::<Vec<_>>()
         .join(", ");
     let room = usize::from(height);
-    let can_expand = up_count * 2 + usize::from(net.peer.is_some()) <= room;
+    let management = net.other.iter().any(|i| i.up);
+    let can_expand =
+        up_count * 2 + usize::from(net.peer.is_some()) + usize::from(management) <= room;
     let mut lines = Vec::new();
     for link in net.links.iter().filter(|l| l.up).take(room) {
         let speed = link
@@ -182,24 +184,46 @@ fn network_lines(net: &Net, width: u16, height: u16, t: &Theme) -> Vec<Line<'sta
             .ok()
             .map(|_| &link.rdma_tx_bytes_per_s)
             .unwrap_or(&link.tx_bytes_per_s);
-        let kind =
-            if link.rdma_rx_bytes_per_s.ok().is_some() || link.rdma_tx_bytes_per_s.ok().is_some() {
-                "rdma"
-            } else {
-                "eth"
-            };
-        let rates = format!("▼{} ▲{} {kind}", compact_rate(rx), compact_rate(tx));
+        let rx_kind = if link.rdma_rx_bytes_per_s.ok().is_some() {
+            "rdma"
+        } else {
+            "eth"
+        };
+        let tx_kind = if link.rdma_tx_bytes_per_s.ok().is_some() {
+            "rdma"
+        } else {
+            "eth"
+        };
+        let mixed = rx_kind != tx_kind;
+        let rates = if width >= 44 {
+            format!(
+                "rdma ▼{} ▲{} eth ▼{} ▲{}",
+                compact_rate(&link.rdma_rx_bytes_per_s),
+                compact_rate(&link.rdma_tx_bytes_per_s),
+                compact_rate(&link.rx_bytes_per_s),
+                compact_rate(&link.tx_bytes_per_s),
+            )
+        } else if mixed {
+            format!(
+                "▼{} {rx_kind} ▲{} {tx_kind}",
+                compact_rate(rx),
+                compact_rate(tx)
+            )
+        } else {
+            format!("▼{} ▲{} {rx_kind}", compact_rate(rx), compact_rate(tx))
+        };
         let mut text = format!("{}{speed} {rates}", link.iface);
         if Line::raw(text.as_str()).width() > usize::from(width) && can_expand {
             let mut name = format!("{}{speed}", link.iface);
             if Line::raw(name.as_str()).width() > usize::from(width) {
                 name.clone_from(&link.iface);
             }
-            let rates = if Line::raw(rates.as_str()).width() > usize::from(width) {
-                format!("▼{} ▲{}", compact_rate(rx), compact_rate(tx))
-            } else {
-                rates
-            };
+            let rates =
+                if Line::raw(rates.as_str()).width() > usize::from(width) && !mixed && width < 44 {
+                    format!("▼{} ▲{}", compact_rate(rx), compact_rate(tx))
+                } else {
+                    rates
+                };
             lines.push(Line::styled(name, t.main()));
             lines.push(Line::styled(rates, t.main()));
         } else {
@@ -207,7 +231,13 @@ fn network_lines(net: &Net, width: u16, height: u16, t: &Theme) -> Vec<Line<'sta
                 text = format!("{} {rates}", link.iface);
             }
             if Line::raw(text.as_str()).width() > usize::from(width) {
-                text = format!("{} ▼{} ▲{}", link.iface, compact_rate(rx), compact_rate(tx));
+                text = if !mixed && width < 44 {
+                    format!("{} ▼{} ▲{}", link.iface, compact_rate(rx), compact_rate(tx))
+                } else if Line::raw(rates.as_str()).width() <= usize::from(width) {
+                    rates
+                } else {
+                    link.iface.clone()
+                };
             }
             lines.push(Line::styled(text, t.main()));
         }
@@ -223,24 +253,33 @@ fn network_lines(net: &Net, width: u16, height: u16, t: &Theme) -> Vec<Line<'sta
             }
         }
     }
-    if !down.is_empty() && lines.len() < room {
-        lines.push(Line::styled(format!("down: {down}"), t.inactive()));
-    }
-    for iface in net
-        .other
-        .iter()
-        .filter(|i| i.up)
-        .take(room.saturating_sub(lines.len()))
-    {
-        lines.push(Line::styled(
-            format!(
+    if management && lines.len() < room {
+        let mut text = String::new();
+        for iface in net.other.iter().filter(|i| i.up) {
+            let piece = format!(
                 "{} ▼{} ▲{}",
                 iface.iface,
                 compact_rate(&iface.rx_bytes_per_s),
                 compact_rate(&iface.tx_bytes_per_s)
-            ),
-            t.main(),
-        ));
+            );
+            if Line::raw(text.as_str()).width()
+                + usize::from(!text.is_empty())
+                + Line::raw(piece.as_str()).width()
+                <= usize::from(width)
+            {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(&piece);
+            }
+        }
+        if text.is_empty() {
+            text = net.other.iter().find(|i| i.up).unwrap().iface.clone();
+        }
+        lines.push(Line::styled(text, t.main()));
+    }
+    if !down.is_empty() && lines.len() < room {
+        lines.push(Line::styled(format!("down: {down}"), t.inactive()));
     }
     if lines.is_empty() {
         lines.push(Line::styled("no network interfaces", t.inactive()));
@@ -631,6 +670,81 @@ mod tests {
     }
 
     #[test]
+    fn mixed_network_sources_are_labelled_in_both_directions() {
+        for (rx_missing, expected) in [(true, "▼1K eth ▲8K rdma"), (false, "▼4K rdma ▲2K eth")]
+        {
+            let mut n = net();
+            n.links.retain(|l| l.up);
+            if rx_missing {
+                n.links[0].rdma_rx_bytes_per_s = Val::na("unavailable");
+            } else {
+                n.links[0].rdma_tx_bytes_per_s = Val::na("unavailable");
+            }
+            for (width, height) in [(20, 5), (32, 4)] {
+                let rows = network_lines(&n, width, height, &Theme::off());
+                assert!(rows.iter().any(|l| l.to_string().contains(expected)));
+            }
+        }
+    }
+
+    #[test]
+    fn wide_network_text_shows_rdma_and_eth_separately() {
+        let mut terminal = Terminal::new(TestBackend::new(70, STRIP_HEIGHT)).unwrap();
+        terminal
+            .draw(|f| network(f, f.area(), &net(), &History::default(), &Theme::off()))
+            .unwrap();
+        let rendered = text(&terminal);
+        assert_eq!(rendered.matches("rdma ▼4K ▲8K eth ▼1K ▲2K").count(), 2);
+        let rows = network_lines(&net(), 44, 4, &Theme::off());
+        assert!(rows[0].to_string().contains("rdma ▼4K ▲8K eth ▼1K ▲2K"));
+        let rows = network_lines(&net(), 43, 4, &Theme::off());
+        assert!(rows[0].to_string().contains("▼4K ▲8K rdma"));
+    }
+
+    #[test]
+    fn management_traffic_precedes_inactive_ports_in_four_rows() {
+        let mut n = net();
+        n.other = ["enP7s7", "wlP9s9"]
+            .into_iter()
+            .map(|iface| NetIface {
+                iface: iface.into(),
+                kind: "management".into(),
+                up: true,
+                rx_bytes_per_s: Val::Ok(1024.0),
+                tx_bytes_per_s: Val::Ok(2048.0),
+            })
+            .collect();
+        let mut terminal = Terminal::new(TestBackend::new(200, STRIP_HEIGHT)).unwrap();
+        terminal
+            .draw(|f| {
+                strip(
+                    f,
+                    f.area(),
+                    &n,
+                    &disk(),
+                    &thermal(),
+                    &History::default(),
+                    &[],
+                    &Theme::off(),
+                )
+            })
+            .unwrap();
+        let rendered = text(&terminal);
+        for expected in [
+            "cx0",
+            "cx1",
+            "peer peer",
+            "enP7s7 ▼1K ▲2K",
+            "wlP9s9 ▼1K ▲2K",
+        ] {
+            assert!(rendered.contains(expected), "{expected}: {rendered}");
+        }
+        assert!(!rendered.contains("down:"));
+        let rows = network_lines(&n, 20, 6, &Theme::off());
+        assert!(rows.iter().any(|l| l.to_string().contains("enP7s7")));
+    }
+
+    #[test]
     fn links_fall_back_per_direction_and_keep_inline_peer_when_it_fits() {
         let mut n = net();
         n.links.retain(|l| l.up);
@@ -638,7 +752,7 @@ mod tests {
         let t = Theme::off();
         let expanded = network_lines(&n, 20, 5, &t);
         assert!(expanded[0].to_string().contains("cx0 200G"));
-        assert!(expanded[1].to_string().contains("▼1K ▲8K rdma"));
+        assert!(expanded[1].to_string().contains("▼1K eth ▲8K rdma"));
         let compact = network_lines(&n, 100, 2, &t);
         assert!(compact[1].to_string().contains(" · peer peer"));
         assert_eq!(compact.len(), 2);
@@ -671,7 +785,11 @@ mod tests {
             for (y, name) in [(1, "enP2p1s0f0np0"), (2, "enp1s0f0np0")] {
                 let row: String = (0..width).map(|x| buffer[(x, y)].symbol()).collect();
                 assert!(
-                    row.contains(&format!("{name} 200G ▼218M ▲231M rdma")),
+                    row.contains(&if width >= 70 {
+                        format!("{name} 200G rdma ▼218M ▲231M eth ▼1K ▲2K")
+                    } else {
+                        format!("{name} 200G ▼218M ▲231M rdma")
+                    }),
                     "{row}"
                 );
             }

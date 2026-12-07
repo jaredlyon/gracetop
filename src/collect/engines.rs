@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::collect::Ctx;
+use crate::collect::procs::sanitize;
 use crate::config::DEFAULT_ENGINE_PORTS;
 use crate::model::{Engine, LoadedModel, Process, Val};
 use crate::source::Host;
@@ -14,23 +15,29 @@ use crate::source::Host;
 pub struct EngineCollector {
     last_probe: Option<u64>,
     cached: BTreeMap<u16, Engine>,
-    kinds: BTreeMap<u16, String>,
+    unprobed: BTreeMap<u16, u8>,
+    next_port: Option<u16>,
     tokens: BTreeMap<u16, TokenCounters>,
     backoff: BTreeMap<u16, u64>,
     docker_ports: BTreeMap<u16, String>,
     docker_after: u64,
 }
 
+type Series = BTreeMap<Vec<String>, f64>;
+
 struct TokenCounters {
     at: u64,
-    prompt: Option<f64>,
-    generated: Option<f64>,
+    kind: String,
+    model: Option<String>,
+    prompt: Option<Series>,
+    generated: Option<Series>,
 }
 
 #[derive(Default)]
 struct Metric {
     sum: f64,
     max: f64,
+    series: Series,
 }
 
 #[derive(Default)]
@@ -62,6 +69,9 @@ impl Probe<'_> {
                 io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
             )
         }) {
+            if remaining < self.timeout {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             self.timed_out.set(true);
         }
         result
@@ -84,7 +94,25 @@ impl EngineCollector {
         let gpu_procs: Vec<_> = procs.iter().filter(|p| p.gpu_bytes.is_some()).collect();
         let mut owners = BTreeMap::new();
         let mut inodes = BTreeMap::new();
-        for process in &gpu_procs {
+        for process in procs {
+            let owner = if process.gpu_bytes.is_some() {
+                process
+            } else {
+                let Some(owner) = gpu_procs
+                    .iter()
+                    .copied()
+                    .filter(|gpu| {
+                        gpu.container
+                            .as_ref()
+                            .zip(process.container.as_ref())
+                            .is_some_and(|(gpu, api)| gpu.id == api.id)
+                    })
+                    .max_by_key(|gpu| gpu_size(gpu))
+                else {
+                    continue;
+                };
+                owner
+            };
             let dir = format!("/proc/{}/fd", process.pid);
             for fd in host.list(&dir).unwrap_or_default() {
                 let Some(inode) = host
@@ -99,9 +127,9 @@ impl EngineCollector {
                 else {
                     continue;
                 };
-                let owner = inodes.entry(inode).or_insert(*process);
-                if gpu_size(process) > gpu_size(owner) {
-                    *owner = process;
+                let current = inodes.entry(inode).or_insert(owner);
+                if gpu_size(owner) > gpu_size(current) {
+                    *current = owner;
                 }
             }
         }
@@ -141,6 +169,12 @@ impl EngineCollector {
                             .flatten()
                         {
                             if port.get("Type").and_then(Value::as_str) == Some("tcp")
+                                && port.get("IP").and_then(Value::as_str).is_none_or(|ip| {
+                                    matches!(
+                                        ip,
+                                        "" | "0.0.0.0" | "::" | "127.0.0.1" | "::ffff:127.0.0.1"
+                                    )
+                                })
                                 && let Some(public) = port
                                     .get("PublicPort")
                                     .and_then(Value::as_u64)
@@ -173,9 +207,20 @@ impl EngineCollector {
             .chain(owners.keys().copied())
             .collect();
         self.cached.retain(|port, _| ports.contains(port));
+        self.unprobed
+            .retain(|port, _| self.cached.contains_key(port));
+        for &port in self.cached.keys() {
+            *self.unprobed.entry(port).or_default() += 1;
+        }
         let started = Instant::now();
         let budget = Duration::from_millis(400);
-        for port in ports {
+        let mut ports: Vec<_> = ports.into_iter().collect();
+        if let Some(next) = self.next_port {
+            let start = ports.partition_point(|port| *port < next);
+            let len = ports.len().max(1);
+            ports.rotate_left(start % len);
+        }
+        for &port in &ports {
             if self
                 .backoff
                 .get(&port)
@@ -194,6 +239,7 @@ impl EngineCollector {
                 timeout: Duration::from_millis(ctx.cfg.engine_probe_timeout_ms.max(1)),
                 timed_out: Cell::new(false),
             };
+            self.next_port = Some(port.saturating_add(1));
             match self.probe(&probe, ctx.now_unix_ms) {
                 Ok(Some(mut engine)) => {
                     let process = owners.get(&port).copied().or_else(|| {
@@ -212,9 +258,9 @@ impl EngineCollector {
                         engine.container = process
                             .container
                             .as_ref()
-                            .map(|c| c.name.as_ref().unwrap_or(&c.id).clone());
+                            .map(|c| sanitize(c.name.as_ref().unwrap_or(&c.id)));
                     }
-                    self.kinds.insert(port, engine.kind.clone());
+                    self.unprobed.remove(&port);
                     self.cached.insert(port, engine);
                     if probe.timed_out.get() {
                         self.backoff
@@ -223,7 +269,10 @@ impl EngineCollector {
                         self.backoff.remove(&port);
                     }
                 }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    self.next_port = Some(port);
+                    break;
+                }
                 result => {
                     if let Err(error) = result
                         && matches!(
@@ -236,76 +285,72 @@ impl EngineCollector {
                     }
                     self.cached.remove(&port);
                     self.tokens.remove(&port);
+                    self.unprobed.remove(&port);
                 }
             }
         }
+        self.cached
+            .retain(|port, _| self.unprobed.get(port).is_none_or(|misses| *misses < 3));
+        self.tokens.retain(|port, _| self.cached.contains_key(port));
         self.cached.values().cloned().collect()
     }
 
     fn probe(&mut self, probe: &Probe<'_>, now: u64) -> io::Result<Option<Engine>> {
-        let known = self.kinds.get(&probe.port).cloned();
-        if known
-            .as_deref()
-            .is_none_or(|k| !matches!(k, "ollama" | "comfyui"))
-        {
-            match probe.get("/metrics") {
-                Ok(text) => {
-                    let kind = known.as_deref().or_else(|| metric_kind(&text));
-                    if let Some(kind) = kind {
-                        return Ok(Some(self.prometheus_engine(kind, probe.port, &text, now)));
-                    }
+        match probe.get("/metrics") {
+            Ok(text) => {
+                if let Some(kind) = metric_kind(&text) {
+                    return Ok(Some(self.prometheus_engine(kind, probe.port, &text, now)));
                 }
-                Err(error) if known.is_some() || terminal_error(&error) => return Err(error),
-                Err(_) => {}
             }
+            Err(error) if terminal_error(&error) => return Err(error),
+            Err(_) => {}
         }
-        if known.as_deref().is_none_or(|k| k == "ollama") {
-            match probe.get("/api/ps") {
-                Ok(text) => {
-                    if let Ok(json) = serde_json::from_str::<Value>(&text)
-                        && let Some(models) = json.get("models").and_then(Value::as_array)
-                    {
-                        let mut engine = empty_engine("ollama", probe.port);
-                        engine.loaded_models = models
-                            .iter()
-                            .filter_map(|model| {
-                                Some(LoadedModel {
-                                    name: model.get("name")?.as_str()?.to_owned(),
-                                    size_bytes: model.get("size")?.as_u64()?,
-                                })
-                            })
-                            .collect();
-                        return Ok(Some(engine));
-                    }
-                }
-                Err(error) if known.is_some() || terminal_error(&error) => return Err(error),
-                Err(_) => {}
-            }
-        }
-        if known.as_deref().is_none_or(|k| k == "comfyui") {
-            let text = probe.get("/system_stats")?;
-            if let Ok(json) = serde_json::from_str::<Value>(&text)
-                && json
-                    .as_object()
-                    .is_some_and(|object| object.contains_key("system"))
-            {
-                let mut engine = empty_engine("comfyui", probe.port);
-                if let Ok(queue) = probe.get("/queue")
-                    && let Ok(json) = serde_json::from_str::<Value>(&queue)
+        match probe.get("/api/ps") {
+            Ok(text) => {
+                if let Ok(json) = serde_json::from_str::<Value>(&text)
+                    && let Some(models) = json.get("models").and_then(Value::as_array)
                 {
-                    engine.running = queue_size(&json, "queue_running");
-                    engine.waiting = queue_size(&json, "queue_pending");
+                    self.tokens.remove(&probe.port);
+                    let mut engine = empty_engine("ollama", probe.port);
+                    engine.loaded_models = models
+                        .iter()
+                        .filter_map(|model| {
+                            Some(LoadedModel {
+                                name: sanitize(model.get("name")?.as_str()?),
+                                size_bytes: model.get("size")?.as_u64()?,
+                            })
+                        })
+                        .collect();
+                    return Ok(Some(engine));
                 }
-                return Ok(Some(engine));
             }
+            Err(error) if terminal_error(&error) => return Err(error),
+            Err(_) => {}
+        }
+        let text = probe.get("/system_stats")?;
+        if let Ok(json) = serde_json::from_str::<Value>(&text)
+            && json
+                .as_object()
+                .is_some_and(|object| object.contains_key("system"))
+        {
+            self.tokens.remove(&probe.port);
+            let mut engine = empty_engine("comfyui", probe.port);
+            if let Ok(queue) = probe.get("/queue")
+                && let Ok(json) = serde_json::from_str::<Value>(&queue)
+            {
+                engine.running = queue_size(&json, "queue_running");
+                engine.waiting = queue_size(&json, "queue_pending");
+            }
+            return Ok(Some(engine));
         }
         Ok(None)
     }
 
     fn prometheus_engine(&mut self, kind: &str, port: u16, text: &str, now: u64) -> Engine {
-        let metrics = parse_metrics(text);
+        let mut metrics = parse_metrics(text);
         let mut engine = empty_engine(kind, port);
-        engine.model = metrics.model.clone();
+        let model = metrics.model.take();
+        engine.model = model.as_deref().map(sanitize);
         type Names = &'static [&'static str];
         let (running, waiting, kv, prompt, generated): (Names, Names, Names, Names, Names) =
             match kind {
@@ -359,18 +404,31 @@ impl EngineCollector {
                     ],
                 ),
             };
-        engine.running = gauge(&metrics, running).map(|v| v as u32);
-        engine.waiting = gauge(&metrics, waiting).map(|v| v as u32);
+        engine.running = sum(&metrics, running).map(|v| v as u32);
+        engine.waiting = sum(&metrics, waiting).map(|v| v as u32);
         engine.kv_cache_pct = gauge(&metrics, kv).map(|v| v * 100.0);
-        let prompt = counter(&metrics, prompt);
-        let generated = counter(&metrics, generated);
-        let previous = self.tokens.get(&port);
-        engine.prompt_tokens_per_s = token_rate(previous.map(|p| (p.at, p.prompt)), prompt, now);
-        engine.gen_tokens_per_s = token_rate(previous.map(|p| (p.at, p.generated)), generated, now);
+        let prompt = counter(&mut metrics, prompt);
+        let generated = counter(&mut metrics, generated);
+        let previous = self
+            .tokens
+            .get(&port)
+            .filter(|p| p.kind == kind && p.model == model);
+        engine.prompt_tokens_per_s = token_rate(
+            previous.and_then(|p| p.prompt.as_ref().map(|series| (p.at, series))),
+            prompt.as_ref(),
+            now,
+        );
+        engine.gen_tokens_per_s = token_rate(
+            previous.and_then(|p| p.generated.as_ref().map(|series| (p.at, series))),
+            generated.as_ref(),
+            now,
+        );
         self.tokens.insert(
             port,
             TokenCounters {
                 at: now,
+                kind: kind.into(),
+                model,
                 prompt,
                 generated,
             },
@@ -425,7 +483,17 @@ fn listen_sockets(text: &str) -> Vec<(u64, u16)> {
             if fields.nth(1)? != "0A" {
                 return None;
             }
-            let port = u16::from_str_radix(local.rsplit(':').next()?, 16).ok()?;
+            let (address, port) = local.rsplit_once(':')?;
+            if !matches!(
+                address,
+                "00000000"
+                    | "0100007F"
+                    | "00000000000000000000000000000000"
+                    | "0000000000000000FFFF00000100007F"
+            ) {
+                return None;
+            }
+            let port = u16::from_str_radix(port, 16).ok()?;
             Some((fields.nth(5)?.parse().ok()?, port))
         })
         .collect()
@@ -454,6 +522,7 @@ fn parse_metrics(text: &str) -> Metrics {
         };
         let name = &line[..end];
         let mut rest = &line[end..];
+        let mut labels = Vec::new();
         if rest.starts_with('{') {
             let mut quoted = false;
             let mut escaped = false;
@@ -481,8 +550,14 @@ fn parse_metrics(text: &str) -> Metrics {
             if result.model.is_none() {
                 result.model = model_label(&rest[1..close]);
             }
+            labels = label_fields(&rest[1..close])
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            labels.sort_unstable();
             rest = &rest[close + 1..];
         }
+        labels.insert(0, name.to_owned());
         let Some(value) = rest
             .split_whitespace()
             .next()
@@ -494,15 +569,18 @@ fn parse_metrics(text: &str) -> Metrics {
         let metric = result.values.entry(name.to_owned()).or_insert(Metric {
             sum: 0.0,
             max: value,
+            series: BTreeMap::new(),
         });
         metric.sum += value;
         metric.max = metric.max.max(value);
+        metric.series.insert(labels, value);
     }
     result
 }
 
-fn model_label(labels: &str) -> Option<String> {
+fn label_fields(labels: &str) -> Vec<&str> {
     // Split only outside quoted strings; model names may contain spaces or commas.
+    let mut fields = Vec::new();
     let mut quoted = false;
     let mut escaped = false;
     let mut begin = 0;
@@ -522,16 +600,19 @@ fn model_label(labels: &str) -> Option<String> {
             quoted = !quoted;
         }
         if character == ',' && !quoted {
-            let label = labels[begin..index].trim();
-            if let Some(value) = label.strip_prefix("model_name=") {
-                return serde_json::from_str::<String>(value)
-                    .ok()
-                    .filter(|v| !v.is_empty());
-            }
+            fields.push(labels[begin..index].trim());
             begin = index + 1;
         }
     }
-    None
+    fields
+}
+
+fn model_label(labels: &str) -> Option<String> {
+    label_fields(labels).into_iter().find_map(|label| {
+        serde_json::from_str::<String>(label.strip_prefix("model_name=")?)
+            .ok()
+            .filter(|value| !value.is_empty())
+    })
 }
 
 fn gauge(metrics: &Metrics, names: &[&str]) -> Val<f64> {
@@ -542,23 +623,39 @@ fn gauge(metrics: &Metrics, names: &[&str]) -> Val<f64> {
         .unwrap_or_else(|| Val::na("not supported"))
 }
 
-fn counter(metrics: &Metrics, names: &[&str]) -> Option<f64> {
+fn sum(metrics: &Metrics, names: &[&str]) -> Val<f64> {
     names
         .iter()
         .find_map(|name| metrics.values.get(*name))
-        .map(|m| m.sum)
+        .map(|metric| Val::Ok(metric.sum))
+        .unwrap_or_else(|| Val::na("not supported"))
 }
 
-fn token_rate(previous: Option<(u64, Option<f64>)>, current: Option<f64>, now: u64) -> Val<f64> {
+fn counter(metrics: &mut Metrics, names: &[&str]) -> Option<Series> {
+    names
+        .iter()
+        .find_map(|name| metrics.values.remove(*name))
+        .map(|metric| metric.series)
+}
+
+fn token_rate(previous: Option<(u64, &Series)>, current: Option<&Series>, now: u64) -> Val<f64> {
     let Some(current) = current else {
         return Val::na("not supported");
     };
-    match previous {
-        Some((at, Some(before))) if now > at && current >= before => {
-            Val::Ok((current - before) * 1000.0 / (now - at) as f64)
+    if let Some((at, before)) = previous
+        && now > at
+        && before.len() == current.len()
+    {
+        let mut delta = 0.0;
+        for (labels, value) in current {
+            let Some(previous) = before.get(labels).filter(|previous| value >= *previous) else {
+                return Val::na("warming up");
+            };
+            delta += value - previous;
         }
-        _ => Val::na("warming up"),
+        return Val::Ok(delta * 1000.0 / (now - at) as f64);
     }
+    Val::na("warming up")
 }
 
 #[cfg(test)]
@@ -580,6 +677,7 @@ mod tests {
         files: BTreeMap<String, String>,
         links: BTreeMap<String, String>,
         docker: Option<String>,
+        delay: Duration,
     }
     impl Host for Fake {
         fn read(&self, p: &str) -> io::Result<String> {
@@ -604,10 +702,16 @@ mod tests {
         fn statvfs(&self, _: &str) -> io::Result<FsStat> {
             Err(io::ErrorKind::NotFound.into())
         }
-        fn http_get(&self, port: u16, path: &str, _: Duration) -> io::Result<String> {
+        fn http_get(&self, port: u16, path: &str, timeout: Duration) -> io::Result<String> {
             self.calls.borrow_mut().push((port, path.into()));
             if self.timeout == Some(port) {
                 return Err(io::ErrorKind::TimedOut.into());
+            }
+            if self.bodies.contains_key(&(port, path.into())) {
+                std::thread::sleep(self.delay.min(timeout));
+                if self.delay > timeout {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
             }
             self.bodies
                 .get(&(port, path.into()))
@@ -652,11 +756,8 @@ mod tests {
         let metrics = parse_metrics(
             "vllm:num_requests_running{engine=\"0\"} 3\nvllm:num_requests_running{engine=\"1\"} 7\nvllm:prompt_tokens_total{engine=\"0\"} 10\nvllm:prompt_tokens_total{engine=\"1\"} 20\n",
         );
-        assert_eq!(
-            gauge(&metrics, &["vllm:num_requests_running"]),
-            Val::Ok(7.0)
-        );
-        assert_eq!(counter(&metrics, &["vllm:prompt_tokens_total"]), Some(30.0));
+        assert_eq!(sum(&metrics, &["vllm:num_requests_running"]), Val::Ok(10.0));
+        assert_eq!(sum(&metrics, &["vllm:prompt_tokens_total"]), Val::Ok(30.0));
         assert_eq!(
             model_label("other=\"comma, space }\",model_name=\"a model\""),
             Some("a model".into())
@@ -720,7 +821,7 @@ mod tests {
                 .filter(|(p, _)| *p == 11434)
                 .map(|(_, p)| p.as_str())
                 .collect::<Vec<_>>(),
-            ["/api/ps"]
+            ["/metrics", "/api/ps"]
         );
         host.calls.borrow_mut().clear();
         collector.sample(
@@ -895,5 +996,273 @@ mod tests {
                 .all(|e| e.container.as_deref() == Some("inference"))
         );
         assert!(!host.calls.borrow().iter().any(|(port, _)| *port == 9002));
+    }
+
+    fn process(pid: u32, gpu: Option<u64>, container: Option<&str>) -> Process {
+        Process {
+            pid,
+            start_ticks: 1,
+            user: "tester".into(),
+            name: "python".into(),
+            cmd: String::new(),
+            cpu_pct: Val::na("warming up"),
+            rss_bytes: 0,
+            anon_bytes: 0,
+            gpu_bytes: gpu.map(Val::Ok),
+            footprint_bytes: 0,
+            peak_rss_bytes: 0,
+            peak_gpu_bytes: None,
+            container: container.map(|id| crate::model::Container {
+                id: id.into(),
+                name: None,
+            }),
+            engine: None,
+            hints: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn request_counts_sum_engines_but_kv_uses_maximum() {
+        let engine = EngineCollector::new().prometheus_engine(
+            "vllm",
+            8000,
+            "vllm:num_requests_running{engine=\"0\"} 3\nvllm:num_requests_running{engine=\"1\"} 7\nvllm:num_requests_waiting{engine=\"0\"} 2\nvllm:num_requests_waiting{engine=\"1\"} 4\nvllm:kv_cache_usage_perc{engine=\"0\"} 0.2\nvllm:kv_cache_usage_perc{engine=\"1\"} 0.4\n",
+            0,
+        );
+        assert_eq!(engine.running, Val::Ok(10));
+        assert_eq!(engine.waiting, Val::Ok(6));
+        assert_eq!(engine.kv_cache_pct, Val::Ok(40.0));
+    }
+
+    #[test]
+    fn token_rates_reject_replacement_and_masked_series_resets() {
+        let mut collector = EngineCollector::new();
+        let counters = |model: &str, a, b| {
+            format!(
+                "vllm:generation_tokens_total{{engine=\"0\",model_name=\"{model}\"}} {a}\nvllm:generation_tokens_total{{engine=\"1\",model_name=\"{model}\"}} {b}\n"
+            )
+        };
+        collector.prometheus_engine("vllm", 8000, &counters("old", 1000, 1000), 0);
+        let reset = collector.prometheus_engine("vllm", 8000, &counters("old", 10, 2100), 1000);
+        assert_eq!(reset.gen_tokens_per_s, Val::na("warming up"));
+        let increment = collector.prometheus_engine("vllm", 8000, &counters("old", 20, 2200), 2000);
+        assert_eq!(increment.gen_tokens_per_s, Val::Ok(110.0));
+        let replacement =
+            collector.prometheus_engine("vllm", 8000, &counters("new", 1000, 3300), 3000);
+        assert_eq!(replacement.gen_tokens_per_s, Val::na("warming up"));
+        let removed = collector.prometheus_engine(
+            "vllm",
+            8000,
+            "vllm:generation_tokens_total{engine=\"0\",model_name=\"new\"} 1010\n",
+            4000,
+        );
+        assert_eq!(removed.gen_tokens_per_s, Val::na("warming up"));
+        let reordered = collector.prometheus_engine(
+            "vllm",
+            8000,
+            "vllm:generation_tokens_total{model_name=\"new\",engine=\"0\"} 1020\n",
+            5000,
+        );
+        assert_eq!(reordered.gen_tokens_per_s, Val::Ok(10.0));
+    }
+
+    #[test]
+    fn discovers_replacement_services_on_same_port() {
+        let cfg = Config::default();
+        let mut collector = EngineCollector::new();
+        let mut host = Fake::default();
+        for (now, metrics, api, kind) in [
+            (0, Some(VLLM), None, "vllm"),
+            (5000, Some("sglang:num_running_reqs 2\n"), None, "sglang"),
+            (10000, None, Some("{\"models\":[]}"), "ollama"),
+            (15000, Some(VLLM), None, "vllm"),
+            (20000, None, Some("{\"models\":[]}"), "ollama"),
+        ] {
+            host.bodies.clear();
+            if let Some(body) = metrics {
+                host.bodies.insert((8000, "/metrics".into()), body.into());
+            }
+            if let Some(body) = api {
+                host.bodies.insert((8000, "/api/ps".into()), body.into());
+            }
+            let engines = collector.sample(
+                &host,
+                &Ctx {
+                    now_unix_ms: now,
+                    dt_secs: None,
+                    cfg: &cfg,
+                },
+                &[],
+            );
+            assert_eq!(engines.len(), 1);
+            assert_eq!(engines[0].kind, kind);
+        }
+    }
+
+    #[test]
+    fn discovers_cpu_api_listener_in_gpu_container() {
+        let mut host = Fake::default();
+        host.links
+            .insert("/proc/43/fd/7".into(), "socket:[555]".into());
+        host.files.insert(
+            "/proc/net/tcp".into(),
+            "0: 0100007F:2328 00000000:0000 0A 0:0 00:0 0 1000 0 555".into(),
+        );
+        host.docker = Some(r#"[{"Id":"abcdef123456","Ports":[]}]"#.into());
+        host.bodies.insert((9000, "/metrics".into()), VLLM.into());
+        let cfg = Config::default();
+        let engines = EngineCollector::new().sample(
+            &host,
+            &Ctx {
+                now_unix_ms: 0,
+                dt_secs: None,
+                cfg: &cfg,
+            },
+            &[
+                process(42, Some(100), Some("abcdef123456")),
+                process(43, None, Some("abcdef123456")),
+            ],
+        );
+        assert_eq!(engines.len(), 1);
+        assert_eq!((engines[0].port, engines[0].pid), (9000, Some(42)));
+    }
+
+    #[test]
+    fn loopback_owner_ignores_larger_lan_listener_and_docker_mapping() {
+        let mut host = Fake::default();
+        for (pid, inode) in [(42, 555), (43, 666)] {
+            host.links
+                .insert(format!("/proc/{pid}/fd/7"), format!("socket:[{inode}]"));
+        }
+        host.files.insert("/proc/net/tcp".into(),
+            "0: 0100007F:2328 00000000:0000 0A 0:0 00:0 0 1000 0 555\n1: 0264A8C0:2328 00000000:0000 0A 0:0 00:0 0 1000 0 666".into());
+        host.docker = Some(r#"[{"Id":"abcdef123456","Ports":[{"Type":"tcp","IP":"192.168.100.2","PublicPort":9001}]}]"#.into());
+        for port in [9000, 9001] {
+            host.bodies.insert((port, "/metrics".into()), VLLM.into());
+        }
+        let cfg = Config::default();
+        let engines = EngineCollector::new().sample(
+            &host,
+            &Ctx {
+                now_unix_ms: 0,
+                dt_secs: None,
+                cfg: &cfg,
+            },
+            &[
+                process(42, Some(100), None),
+                process(43, Some(1000), Some("abcdef123456")),
+            ],
+        );
+        assert_eq!(engines.len(), 1);
+        assert_eq!((engines[0].port, engines[0].pid), (9000, Some(42)));
+        assert!(!host.calls.borrow().iter().any(|(port, _)| *port == 9001));
+    }
+
+    #[test]
+    fn budget_exhaustion_rotates_without_backoff() {
+        let cfg = Config {
+            engine_ports: vec![7001, 7002, 7003],
+            ..Config::default()
+        };
+        let mut host = Fake {
+            delay: Duration::from_millis(150),
+            ..Fake::default()
+        };
+        for port in &cfg.engine_ports {
+            host.bodies.insert((*port, "/metrics".into()), VLLM.into());
+        }
+        let mut collector = EngineCollector::new();
+        for now in [0, 5000, 10000] {
+            collector.sample(
+                &host,
+                &Ctx {
+                    now_unix_ms: now,
+                    dt_secs: None,
+                    cfg: &cfg,
+                },
+                &[],
+            );
+        }
+        for port in &cfg.engine_ports {
+            assert!(
+                collector.cached.contains_key(port),
+                "undetected port {port}"
+            );
+            assert!(
+                !collector.backoff.contains_key(port),
+                "budget penalized port {port}"
+            );
+        }
+    }
+
+    #[test]
+    fn cached_engines_expire_after_three_unprobed_periods() {
+        let cfg = Config {
+            engine_ports: (7001..=7010).collect(),
+            ..Config::default()
+        };
+        let mut collector = EngineCollector::new();
+        collector.cached.insert(7010, empty_engine("vllm", 7010));
+        let mut host = Fake {
+            delay: Duration::from_millis(150),
+            ..Fake::default()
+        };
+        for port in &cfg.engine_ports {
+            host.bodies.insert((*port, "/metrics".into()), VLLM.into());
+        }
+        for now in [0, 5000] {
+            let rows = collector.sample(
+                &host,
+                &Ctx {
+                    now_unix_ms: now,
+                    dt_secs: None,
+                    cfg: &cfg,
+                },
+                &[],
+            );
+            assert!(rows.iter().any(|row| row.port == 7010));
+        }
+        let rows = collector.sample(
+            &host,
+            &Ctx {
+                now_unix_ms: 10000,
+                dt_secs: None,
+                cfg: &cfg,
+            },
+            &[],
+        );
+        assert!(!rows.iter().any(|row| row.port == 7010));
+    }
+
+    #[test]
+    fn engine_model_strings_replace_control_characters() {
+        let mut collector = EngineCollector::new();
+        let engine = collector.prometheus_engine(
+            "vllm",
+            8000,
+            "vllm:num_requests_running{model_name=\"a\\n\\u001b\\t\"} 1\n",
+            0,
+        );
+        assert_eq!(engine.model.as_deref(), Some("a???"));
+        let mut host = Fake::default();
+        host.bodies.insert(
+            (11434, "/api/ps".into()),
+            r#"{"models":[{"name":"a\n\u001b\t","size":123}]}"#.into(),
+        );
+        let cfg = Config::default();
+        let mut owner = process(42, Some(100), Some("abcdef123456"));
+        owner.engine = Some("ollama".into());
+        owner.container.as_mut().unwrap().name = Some("a\n\u{1b}\t".into());
+        let rows = collector.sample(
+            &host,
+            &Ctx {
+                now_unix_ms: 0,
+                dt_secs: None,
+                cfg: &cfg,
+            },
+            &[owner],
+        );
+        assert_eq!(rows[0].loaded_models[0].name, "a???");
+        assert_eq!(rows[0].container.as_deref(), Some("a???"));
     }
 }

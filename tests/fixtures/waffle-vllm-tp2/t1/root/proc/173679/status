@@ -1,6 +1,6 @@
 Name:	herdr-core
 Umask:	0002
-State:	R (running)
+State:	S (sleeping)
 Tgid:	173679
 Ngid:	0
 Pid:	173679
@@ -16,19 +16,19 @@ NSpgid:	173679
 NSsid:	173679
 Kthread:	0
 VmPeak:	  133304 kB
-VmSize:	   74824 kB
+VmSize:	   57632 kB
 VmLck:	       0 kB
 VmPin:	       0 kB
 VmHWM:	   70300 kB
-VmRSS:	   36724 kB
-RssAnon:	   31460 kB
+VmRSS:	   24908 kB
+RssAnon:	   19644 kB
 RssFile:	    5264 kB
 RssShmem:	       0 kB
-VmData:	   67608 kB
+VmData:	   50416 kB
 VmStk:	     132 kB
 VmExe:	    7008 kB
 VmLib:	       8 kB
-VmPTE:	     540 kB
+VmPTE:	     324 kB
 VmSwap:	       0 kB
 HugetlbPages:	       0 kB
 CoreDumping:	0
@@ -55,5 +55,5 @@ Cpus_allowed:	fffff
 Cpus_allowed_list:	0-19
 Mems_allowed:	00000000,00000001
 Mems_allowed_list:	0
-voluntary_ctxt_switches:	18979481
-nonvoluntary_ctxt_switches:	44930
+voluntary_ctxt_switches:	24270772
+nonvoluntary_ctxt_switches:	65396

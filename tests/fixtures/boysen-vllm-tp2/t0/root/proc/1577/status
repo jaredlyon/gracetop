@@ -15,16 +15,16 @@ NSpid:	1577
 NSpgid:	1577
 NSsid:	1577
 Kthread:	0
-VmPeak:	 1282812 kB
-VmSize:	 1282812 kB
+VmPeak:	 1282820 kB
+VmSize:	 1282820 kB
 VmLck:	       0 kB
 VmPin:	       0 kB
-VmHWM:	   18132 kB
-VmRSS:	   18132 kB
-RssAnon:	    7152 kB
-RssFile:	   10980 kB
+VmHWM:	   18628 kB
+VmRSS:	   18628 kB
+RssAnon:	    7588 kB
+RssFile:	   11040 kB
 RssShmem:	       0 kB
-VmData:	   84708 kB
+VmData:	   84716 kB
 VmStk:	     132 kB
 VmExe:	    8872 kB
 VmLib:	       8 kB

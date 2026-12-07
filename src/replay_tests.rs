@@ -77,17 +77,26 @@ fn recorded_ledgers_conserve_memory_and_match_nvml() {
         let ledger = &snapshot.memory.ledger;
         assert!(ledger.unaccounted_bytes.unsigned_abs() <= 8 * GIB);
         let raw = last_gpu(dir);
-        let expected: u64 = raw
+        let procs: Vec<_> = raw
             .devices
             .expect("recorded GPU devices")
             .into_iter()
             .flat_map(|device| device.processes.expect("recorded GPU process query"))
-            .filter_map(|process| process.used_bytes)
-            .sum();
+            .collect();
+        let expected: u64 = procs.iter().filter_map(|process| process.used_bytes).sum();
+        let pids: std::collections::BTreeSet<u32> = procs.iter().map(|p| p.pid).collect();
         assert_eq!(ledger.gpu_bytes, Val::Ok(expected), "{fixture}");
         assert!(ledger.gpu_coverage.complete, "{fixture}");
-        assert_eq!(ledger.gpu_coverage.visible_procs, 1, "{fixture}");
-        assert_eq!(ledger.gpu_coverage.total_procs, 1, "{fixture}");
+        assert_eq!(
+            ledger.gpu_coverage.visible_procs as usize,
+            pids.len(),
+            "{fixture}"
+        );
+        assert_eq!(
+            ledger.gpu_coverage.total_procs as usize,
+            pids.len(),
+            "{fixture}"
+        );
     }
 }
 
@@ -382,7 +391,7 @@ fn recorded_head_renders_memory_and_engine_at_dashboard_sizes() {
         } else {
             Theme::off()
         };
-        let mut app = App::new(theme);
+        let mut app = App::new(theme, false);
         terminal
             .draw(|frame| app.draw(frame, &snapshot, &history, snapshot.interval_ms))
             .expect("draw recorded dashboard");
