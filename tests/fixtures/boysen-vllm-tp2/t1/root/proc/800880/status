@@ -1,0 +1,39 @@
+Name:	python3
+State:	Z (zombie)
+Tgid:	800880
+Ngid:	0
+Pid:	800880
+PPid:	796181
+TracerPid:	0
+Uid:	0	0	0	0
+Gid:	0	0	0	0
+FDSize:	0
+Groups:	0 44 993 
+NStgid:	800880	165
+NSpid:	800880	165
+NSpgid:	797832	67
+NSsid:	797832	67
+Kthread:	0
+Threads:	1
+SigQ:	3/512927
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	0000000000000000
+SigIgn:	0000000001001000
+SigCgt:	0000000100000000
+CapInh:	0000000000000000
+CapPrm:	000001ffffffffff
+CapEff:	000001ffffffffff
+CapBnd:	000001ffffffffff
+CapAmb:	0000000000000000
+NoNewPrivs:	0
+Seccomp:	0
+Seccomp_filters:	0
+Speculation_Store_Bypass:	thread vulnerable
+SpeculationIndirectBranch:	unknown
+Cpus_allowed:	fffff
+Cpus_allowed_list:	0-19
+Mems_allowed:	00000000,00000001
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	1741
+nonvoluntary_ctxt_switches:	8

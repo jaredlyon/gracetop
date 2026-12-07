@@ -1,0 +1,59 @@
+Name:	polkitd
+Umask:	0077
+State:	S (sleeping)
+Tgid:	6123
+Ngid:	0
+Pid:	6123
+PPid:	5656
+TracerPid:	0
+Uid:	1132061	1132061	1132061	1132061
+Gid:	1132061	1132061	1132061	1132061
+FDSize:	128
+Groups:	1132061 
+NStgid:	6123	286
+NSpid:	6123	286
+NSpgid:	6123	286
+NSsid:	6123	286
+Kthread:	0
+VmPeak:	  450172 kB
+VmSize:	  384636 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	    8684 kB
+VmRSS:	    8684 kB
+RssAnon:	    2512 kB
+RssFile:	    6172 kB
+RssShmem:	       0 kB
+VmData:	   44036 kB
+VmStk:	     132 kB
+VmExe:	     108 kB
+VmLib:	   11004 kB
+VmPTE:	     120 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xffffffffffffff
+Threads:	4
+SigQ:	0/512927
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	0000000000000000
+SigIgn:	0000000000001000
+SigCgt:	0000000100000002
+CapInh:	0000000000000000
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	00000000000000c0
+CapAmb:	0000000000000000
+NoNewPrivs:	1
+Seccomp:	2
+Seccomp_filters:	23
+Speculation_Store_Bypass:	thread vulnerable
+SpeculationIndirectBranch:	unknown
+Cpus_allowed:	e7f9f
+Cpus_allowed_list:	0-4,7-14,17-19
+Mems_allowed:	00000000,00000001
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	2938
+nonvoluntary_ctxt_switches:	19

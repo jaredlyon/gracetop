@@ -26,6 +26,7 @@ pub struct Sampler {
     history: History,
     last_tick: Option<Instant>,
     fixed_dt: Option<f64>,
+    last_unix_ms: Option<u64>,
 }
 
 impl Sampler {
@@ -46,6 +47,7 @@ impl Sampler {
             history: History::new(300),
             last_tick: None,
             fixed_dt: None,
+            last_unix_ms: None,
         }
     }
 
@@ -73,11 +75,17 @@ impl Sampler {
                 .map(|last| now.duration_since(last).as_secs_f64())
         });
         self.last_tick = Some(now);
-        let taken_unix_ms = SystemTime::now()
+        let wall_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis()
             .min(u64::MAX as u128) as u64;
+        // Replay advances a virtual clock by the fixture's dt so period-gated collectors behave as recorded.
+        let taken_unix_ms = match (self.fixed_dt, self.last_unix_ms) {
+            (Some(dt), Some(last)) => last.saturating_add((dt * 1000.0) as u64),
+            _ => wall_ms,
+        };
+        self.last_unix_ms = Some(taken_unix_ms);
         let ctx = Ctx {
             now_unix_ms: taken_unix_ms,
             dt_secs,

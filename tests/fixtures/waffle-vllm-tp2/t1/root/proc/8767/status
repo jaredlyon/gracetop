@@ -1,0 +1,59 @@
+Name:	fail2ban-server
+Umask:	0077
+State:	S (sleeping)
+Tgid:	8767
+Ngid:	0
+Pid:	8767
+PPid:	7584
+TracerPid:	0
+Uid:	1065536	1065536	1065536	1065536
+Gid:	1065536	1065536	1065536	1065536
+FDSize:	128
+Groups:	 
+NStgid:	8767	287
+NSpid:	8767	287
+NSpgid:	8767	287
+NSsid:	8767	287
+Kthread:	0
+VmPeak:	  575964 kB
+VmSize:	  551520 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	   34316 kB
+VmRSS:	   32156 kB
+RssAnon:	   18820 kB
+RssFile:	   13336 kB
+RssShmem:	       0 kB
+VmData:	   61760 kB
+VmStk:	     132 kB
+VmExe:	    6200 kB
+VmLib:	   11696 kB
+VmPTE:	     344 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xffffffffffffff
+Threads:	5
+SigQ:	1/512927
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	0000000000000000
+SigIgn:	0000000001001000
+SigCgt:	0000000100004202
+CapInh:	0000000000000000
+CapPrm:	000001ffffffffff
+CapEff:	000001ffffffffff
+CapBnd:	000001ffffffffff
+CapAmb:	0000000000000000
+NoNewPrivs:	0
+Seccomp:	2
+Seccomp_filters:	1
+Speculation_Store_Bypass:	thread vulnerable
+SpeculationIndirectBranch:	unknown
+Cpus_allowed:	e7f9f
+Cpus_allowed_list:	0-4,7-14,17-19
+Mems_allowed:	00000000,00000001
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	77362
+nonvoluntary_ctxt_switches:	30

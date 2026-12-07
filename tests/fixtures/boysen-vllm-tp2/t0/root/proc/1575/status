@@ -1,0 +1,59 @@
+Name:	bluetoothd
+Umask:	0077
+State:	S (sleeping)
+Tgid:	1575
+Ngid:	0
+Pid:	1575
+PPid:	1
+TracerPid:	0
+Uid:	0	0	0	0
+Gid:	0	0	0	0
+FDSize:	128
+Groups:	 
+NStgid:	1575
+NSpid:	1575
+NSpgid:	1575
+NSsid:	1575
+Kthread:	0
+VmPeak:	   14076 kB
+VmSize:	   14072 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	    6036 kB
+VmRSS:	    6036 kB
+RssAnon:	     748 kB
+RssFile:	    5288 kB
+RssShmem:	       0 kB
+VmData:	     648 kB
+VmStk:	     132 kB
+VmExe:	    1540 kB
+VmLib:	    9860 kB
+VmPTE:	      76 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xffffffffffffff
+Threads:	1
+SigQ:	1/512927
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	0000000000014802
+SigIgn:	0000000000001000
+SigCgt:	0000000000000000
+CapInh:	0000000000000000
+CapPrm:	0000000000001400
+CapEff:	0000000000001400
+CapBnd:	0000000000001400
+CapAmb:	0000000000000000
+NoNewPrivs:	1
+Seccomp:	2
+Seccomp_filters:	3
+Speculation_Store_Bypass:	thread vulnerable
+SpeculationIndirectBranch:	unknown
+Cpus_allowed:	fffff
+Cpus_allowed_list:	0-19
+Mems_allowed:	00000000,00000001
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	850
+nonvoluntary_ctxt_switches:	7

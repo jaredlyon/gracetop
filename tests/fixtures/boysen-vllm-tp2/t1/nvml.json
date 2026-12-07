@@ -1,0 +1,32 @@
+{
+  "driver_version": "580.196.07",
+  "cuda_version": "13.0",
+  "devices": {
+    "Ok": [
+      {
+        "index": 0,
+        "name": "NVIDIA GB10",
+        "uuid": "GPU-00000000-0000-0000-0000-000000000000",
+        "memory_total_bytes": null,
+        "memory_used_bytes": null,
+        "util_gpu_pct": 96,
+        "sm_clock_mhz": 2509,
+        "sm_clock_max_mhz": 3003,
+        "temp_c": 63,
+        "power_mw": 41775,
+        "energy_mj": 3638176011,
+        "throttle_reasons": 0,
+        "pstate": 0,
+        "processes": {
+          "Ok": [
+            {
+              "pid": 802320,
+              "used_bytes": 77182582784,
+              "graphics": false
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

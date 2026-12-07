@@ -1,0 +1,59 @@
+Name:	systemd-logind
+Umask:	0022
+State:	S (sleeping)
+Tgid:	8780
+Ngid:	0
+Pid:	8780
+PPid:	7584
+TracerPid:	0
+Uid:	1065536	1065536	1065536	1065536
+Gid:	1065536	1065536	1065536	1065536
+FDSize:	128
+Groups:	 
+NStgid:	8780	293
+NSpid:	8780	293
+NSpgid:	8780	293
+NSsid:	8780	293
+Kthread:	0
+VmPeak:	   17968 kB
+VmSize:	   17968 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	    7688 kB
+VmRSS:	    7688 kB
+RssAnon:	    1068 kB
+RssFile:	    6620 kB
+RssShmem:	       0 kB
+VmData:	     728 kB
+VmStk:	     132 kB
+VmExe:	     260 kB
+VmLib:	   14472 kB
+VmPTE:	      80 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xffffffffffffff
+Threads:	1
+SigQ:	1/512927
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	0008000000014003
+SigIgn:	0000000000001000
+SigCgt:	0000000000000000
+CapInh:	0000000000000000
+CapPrm:	000000024420020f
+CapEff:	000000024420020f
+CapBnd:	000000024420020f
+CapAmb:	0000000000000000
+NoNewPrivs:	1
+Seccomp:	2
+Seccomp_filters:	20
+Speculation_Store_Bypass:	thread vulnerable
+SpeculationIndirectBranch:	unknown
+Cpus_allowed:	e7f9f
+Cpus_allowed_list:	0-4,7-14,17-19
+Mems_allowed:	00000000,00000001
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	4760
+nonvoluntary_ctxt_switches:	7
