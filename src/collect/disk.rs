@@ -67,7 +67,7 @@ impl DiskCollector {
                 continue;
             };
             if !["ext4", "xfs", "btrfs", "zfs", "f2fs", "vfat", "exfat"].contains(&kind)
-                || !seen.insert(device)
+                || seen.contains(device)
             {
                 continue;
             }
@@ -77,6 +77,7 @@ impl DiskCollector {
                 .replace("\\012", "\n")
                 .replace("\\134", "\\");
             if let Ok(stat) = host.statvfs(&mount) {
+                seen.insert(device);
                 filesystems.push(Filesystem {
                     mount,
                     total_bytes: stat.total_bytes,
@@ -182,6 +183,7 @@ mod tests {
                 page_size: 4096,
                 clock_ticks: 100,
                 redacted: true,
+                step_dt_ms: Vec::new(),
             },
         )
         .unwrap()
@@ -268,5 +270,41 @@ mod tests {
         let second = collector.sample(&host(root), &ctx);
         assert_eq!(second.devices[0].read_bytes_per_s, Val::Ok(25_600.0));
         assert_eq!(second.devices[0].write_bytes_per_s, Val::Ok(102_400.0));
+    }
+
+    #[test]
+    fn inaccessible_mount_does_not_hide_accessible_mount_of_same_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(
+            root,
+            "/proc/mounts",
+            "/dev/sda1 /root/private ext4 rw 0 0\n/dev/sda1 /data ext4 rw 0 0\n/dev/sda1 /duplicate ext4 rw 0 0\n",
+        );
+        fs::write(
+            root.join("errors.json"),
+            r#"{"statvfs:/root/private":"permission_denied"}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("statvfs.json"),
+            r#"{"/data":{"total_bytes":2000,"avail_bytes":1000},"/duplicate":{"total_bytes":2000,"avail_bytes":1000}}"#,
+        )
+        .unwrap();
+        let cfg = Config::default();
+        let ctx = Ctx {
+            now_unix_ms: 0,
+            dt_secs: None,
+            cfg: &cfg,
+        };
+        let disk = DiskCollector::new().sample(&host(root), &ctx);
+        assert_eq!(
+            disk.filesystems,
+            vec![Filesystem {
+                mount: "/data".into(),
+                total_bytes: 2000,
+                avail_bytes: 1000,
+            }]
+        );
     }
 }

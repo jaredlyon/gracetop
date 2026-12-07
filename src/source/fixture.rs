@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
-use std::fs;
-use std::io;
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -17,6 +20,8 @@ pub struct FixtureMeta {
     pub page_size: u64,
     pub clock_ticks: u64,
     pub redacted: bool,
+    #[serde(default)]
+    pub step_dt_ms: Vec<u64>,
 }
 
 pub fn load_meta(fixture_dir: &Path) -> io::Result<FixtureMeta> {
@@ -32,7 +37,7 @@ pub fn step_dir(fixture_dir: &Path, step: u32) -> PathBuf {
 }
 
 pub(super) fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
-    serde_json::from_slice(&fs::read(path)?).map_err(io::Error::other)
+    serde_json::from_slice(&read_bytes(path)?).map_err(io::Error::other)
 }
 
 pub(super) fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
@@ -43,10 +48,68 @@ pub(super) fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> 
 }
 
 pub(super) fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    let mut file = open_path(path, true, false)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::PermissionDenied.into());
     }
-    fs::write(path, bytes)
+    file.set_len(0)?;
+    file.write_all(bytes)
+}
+
+const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    let file = open_path(path, false, false)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
+}
+
+// Keep every traversal relative to an open directory; renamed parents cannot redirect an open.
+fn open_path(path: &Path, create: bool, directory: bool) -> io::Result<File> {
+    let mut dir = File::open(if path.is_absolute() { "/" } else { "." })?;
+    let mut parts = path.components().peekable();
+    while let Some(part) = parts.next() {
+        let name = match part {
+            Component::RootDir | Component::CurDir => continue,
+            Component::Normal(name) => CString::new(name.as_bytes())
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?,
+            _ => return Err(io::ErrorKind::PermissionDenied.into()),
+        };
+        let is_dir = parts.peek().is_some() || directory;
+        if create && is_dir {
+            let result = unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) };
+            if result < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(err);
+                }
+            }
+        }
+        let flags = libc::O_CLOEXEC
+            | libc::O_NOFOLLOW
+            | libc::O_NONBLOCK
+            | if is_dir {
+                libc::O_RDONLY | libc::O_DIRECTORY
+            } else if create {
+                libc::O_WRONLY | libc::O_CREAT
+            } else {
+                libc::O_RDONLY
+            };
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, 0o600) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        dir = unsafe { File::from_raw_fd(fd) };
+    }
+    Ok(dir)
 }
 
 pub(super) fn stored_path(base: &Path, path: &str) -> io::Result<PathBuf> {
@@ -121,9 +184,7 @@ pub struct FixtureHost {
 
 impl FixtureHost {
     pub fn open(step_dir: &Path, meta: &FixtureMeta) -> io::Result<FixtureHost> {
-        if !step_dir.is_dir() {
-            return Err(io::ErrorKind::NotFound.into());
-        }
+        open_path(step_dir, false, true)?;
         Ok(Self {
             dir: step_dir.into(),
             meta: meta.clone(),
@@ -144,7 +205,7 @@ impl FixtureHost {
     }
 
     fn body(&self, base: &Path, path: &str, key: &str) -> io::Result<String> {
-        match fs::read(stored_path(base, path)?) {
+        match read_bytes(&stored_path(base, path)?) {
             Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
             Err(_) => Err(self.error(key)),
         }
@@ -165,11 +226,19 @@ impl Host for FixtureHost {
         if self.errors.contains_key(dir) {
             return Err(self.error(dir));
         }
-        let result = fs::read_dir(stored_path(&self.dir.join("root"), dir)?).and_then(|entries| {
-            entries
-                .map(|entry| entry.map(|e| e.file_name().to_string_lossy().into_owned()))
-                .collect::<io::Result<Vec<_>>>()
-        });
+        let result = open_path(&stored_path(&self.dir.join("root"), dir)?, false, true).and_then(
+            |directory| {
+                let mut names = Vec::new();
+                for entry in fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))? {
+                    let entry = entry?;
+                    let kind = entry.file_type()?;
+                    if kind.is_file() || kind.is_dir() {
+                        names.push(entry.file_name().to_string_lossy().into_owned());
+                    }
+                }
+                Ok(names)
+            },
+        );
         match result {
             Ok(mut names) => {
                 names.sort();
@@ -236,6 +305,7 @@ mod tests {
             page_size: 4096,
             clock_ticks: 100,
             redacted: true,
+            step_dt_ms: Vec::new(),
         };
         write_meta(dir.path(), &meta).unwrap();
         assert_eq!(load_meta(dir.path()).unwrap(), meta);
@@ -262,5 +332,57 @@ mod tests {
             assert!(forbidden(path), "{path}");
         }
         assert!(!forbidden("/sys/class/dmi/id/product_name"));
+    }
+
+    #[test]
+    fn old_metadata_defaults_to_uniform_intervals() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("meta.json"),
+            r#"{"steps":2,"dt_ms":1000,"euid":1,"page_size":4096,"clock_ticks":100,"redacted":true}"#
+        ).unwrap();
+        assert!(load_meta(dir.path()).unwrap().step_dt_ms.is_empty());
+    }
+
+    #[test]
+    fn writes_refuse_symlinked_files_and_parent_directories() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim");
+        fs::write(&victim, b"untouched").unwrap();
+        symlink(&victim, dir.path().join("meta.json")).unwrap();
+        assert!(write_bytes(&dir.path().join("meta.json"), b"bad").is_err());
+        symlink(outside.path(), dir.path().join("t0")).unwrap();
+        assert!(write_bytes(&dir.path().join("t0/victim"), b"bad").is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn replay_refuses_special_files_symlinked_parents_and_oversized_files() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("t0/root/proc");
+        fs::create_dir_all(&root).unwrap();
+        let meta: FixtureMeta = serde_json::from_str(
+            r#"{"steps":1,"dt_ms":1000,"euid":1,"page_size":4096,"clock_ticks":100,"redacted":true}"#
+        ).unwrap();
+        let host = FixtureHost::open(&dir.path().join("t0"), &meta).unwrap();
+        symlink("/etc/passwd", root.join("outward")).unwrap();
+        symlink("/etc", root.join("escape")).unwrap();
+        let fifo = CString::new(root.join("fifo").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let huge = File::create(root.join("huge")).unwrap();
+        huge.set_len(MAX_FILE_BYTES + 1).unwrap();
+        for path in [
+            "/proc/outward",
+            "/proc/escape/passwd",
+            "/proc/fifo",
+            "/proc/huge",
+        ] {
+            assert!(host.read(path).is_err(), "{path}");
+        }
+        assert!(host.list("/proc/escape").is_err());
+        assert_eq!(host.list("/proc").unwrap(), ["huge"]);
+        assert!(read_json::<serde_json::Value>(&root.join("fifo")).is_err());
     }
 }

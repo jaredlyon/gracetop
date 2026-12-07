@@ -91,14 +91,17 @@ pub fn gpu(
             let graph_width = inner.width.saturating_sub(stats_width).saturating_sub(1);
             let graph_area = Rect::new(inner.x, inner.y, graph_width, inner.height);
             draw::graph(f.buffer_mut(), graph_area, &h.gpu_util, Grad::Cpu, false, t);
-            text(
-                f,
-                row(graph_area, 0),
-                Line::styled(
-                    format!("{}%", integer(&devices[0].util_pct)),
-                    t.graph_text(),
-                ),
+            let label = Line::styled(
+                format!("{}%", integer(&devices[0].util_pct)),
+                t.graph_text(),
             );
+            let label_area = Rect::new(
+                graph_area.x,
+                graph_area.y,
+                graph_area.width.min(label.width() as u16),
+                graph_area.height.min(1),
+            );
+            text(f, label_area, label);
             let x = inner.right().saturating_sub(stats_width);
             let mut y = inner.y;
             for device in devices {
@@ -189,24 +192,34 @@ fn gpu_stats(f: &mut Frame, area: Rect, device: &GpuDevice, t: &Theme) {
             t.main(),
         ),
     );
-    text(
-        f,
-        row(inner, 2),
-        Line::from(vec![
-            Span::styled("temp ", t.main()),
-            Span::styled(
-                format!("{}°C", integer(&device.temp_c)),
-                device.temp_c.get().map_or_else(
-                    || t.inactive(),
-                    |v| t.grad(Grad::Temp, f64::from(v) / 105.0 * 100.0),
+    let temperature = format!("{}°C", integer(&device.temp_c));
+    let power = format!("{} W", val(&device.power_w, |v| format!("{v:.1}")));
+    let values_width = Line::raw(&temperature).width() + Line::raw(&power).width();
+    let full_width = values_width + Line::raw("temp  · pwr ").width();
+    let (temp_label, power_label) = if full_width <= usize::from(inner.width) {
+        ("temp ", format!(" · pwr {power}"))
+    } else if values_width + 3 <= usize::from(inner.width) {
+        ("", format!(" · {power}"))
+    } else {
+        ("", String::new())
+    };
+    if Line::raw(&temperature).width() <= usize::from(inner.width) {
+        text(
+            f,
+            row(inner, 2),
+            Line::from(vec![
+                Span::styled(temp_label, t.main()),
+                Span::styled(
+                    temperature,
+                    device.temp_c.get().map_or_else(
+                        || t.inactive(),
+                        |v| t.grad(Grad::Temp, f64::from(v) / 105.0 * 100.0),
+                    ),
                 ),
-            ),
-            Span::styled(
-                format!(" · pwr {} W", val(&device.power_w, |v| format!("{v:.1}"))),
-                t.main(),
-            ),
-        ]),
-    );
+                Span::styled(power_label, t.main()),
+            ]),
+        );
+    }
     let allocation = if device.unified {
         format!(
             "alloc {} unified",
@@ -237,13 +250,20 @@ fn gpu_stats(f: &mut Frame, area: Rect, device: &GpuDevice, t: &Theme) {
     }
 }
 
-pub fn cpu_height(c: &Cpu, compact: bool) -> u16 {
+fn cpu_columns(c: &Cpu, inner_width: u16) -> usize {
+    ((usize::from(inner_width) + 1) / 19)
+        .max(1)
+        .min(c.cores.len().max(1))
+}
+
+pub fn cpu_height(c: &Cpu, compact: bool, width: u16) -> u16 {
+    let columns = cpu_columns(c, width.saturating_sub(2));
     let cores = if compact {
         0
     } else {
         c.clusters
             .iter()
-            .map(|cluster| cluster.core_ids.len().div_ceil(2))
+            .map(|cluster| cluster.core_ids.len().div_ceil(columns))
             .sum::<usize>()
     };
     c.clusters
@@ -292,20 +312,19 @@ pub fn cpu(f: &mut Frame, area: Rect, c: &Cpu, h: &History, t: &Theme) {
         c.total_pct.get().map(|v| v / 100.0),
         t,
     );
-    let columns = ((usize::from(inner.width) + 1) / 19)
-        .max(1)
-        .min(c.cores.len().max(1));
+    let columns = cpu_columns(c, inner.width);
     let cell_width = (usize::from(inner.width).saturating_sub(columns - 1)) / columns;
-    let needed = 1
-        + c.clusters.len()
-        + c.clusters
-            .iter()
-            .map(|cluster| cluster.core_ids.len().div_ceil(columns))
-            .sum::<usize>();
-    let compact = usize::from(inner.height) < needed;
+    let needed = cpu_height(c, false, area.width).saturating_sub(2);
+    let compact = inner.height < needed;
+    let content_height = cpu_height(c, compact, area.width).saturating_sub(2);
+    let separate_clusters = usize::from(inner.height.saturating_sub(content_height))
+        >= c.clusters.len().saturating_sub(1);
     let empty = VecDeque::new();
     let mut y = 1_u16;
-    for cluster in &c.clusters {
+    for (index, cluster) in c.clusters.iter().enumerate() {
+        if index > 0 && separate_clusters {
+            y += 1;
+        }
         if y >= inner.height {
             break;
         }
@@ -380,6 +399,17 @@ pub fn cpu(f: &mut Frame, area: Rect, c: &Cpu, h: &History, t: &Theme) {
             }
             y += 1;
         }
+    }
+    let remaining = inner.height.saturating_sub(y);
+    if remaining >= 2 {
+        draw::graph(
+            f.buffer_mut(),
+            Rect::new(inner.x, inner.y + y, inner.width, remaining),
+            &h.cpu_busy,
+            Grad::Cpu,
+            false,
+            t,
+        );
     }
 }
 
@@ -583,7 +613,7 @@ mod tests {
         let c = cpu_data("X925");
         let mut h = History::new(1000);
         h.core_busy.insert(5, [0.5, 1.0].into());
-        let output = contents(&render(80, cpu_height(&c, false), |f, area| {
+        let output = contents(&render(80, cpu_height(&c, false, 80), |f, area| {
             cpu(f, area, &c, &h, &Theme::default_truecolor())
         }));
         for expected in ["X925 perf", "C5", "C6", "load 1.20 2.30 3.40", "pinned 2"] {
@@ -592,13 +622,13 @@ mod tests {
         assert!(output.contains("100% C6"));
         assert!(!output.contains("%C"));
         assert!(has_braille(&output));
-        assert_eq!(cpu_height(&c, false), 5);
+        assert_eq!(cpu_height(&c, false, 80), 5);
     }
 
     #[test]
     fn compact_clusters_have_meters_without_arm_labels_on_other_cpus() {
         let c = cpu_data("cpu");
-        let b = render(80, cpu_height(&c, true), |f, area| {
+        let b = render(80, cpu_height(&c, true, 80), |f, area| {
             cpu(f, area, &c, &History::default(), &Theme::off())
         });
         let cluster: String = (0..80).map(|x| b[(x, 2)].symbol()).collect();
@@ -618,6 +648,103 @@ mod tests {
         assert!(output.contains("A725 eff"));
         assert!(output.contains('■'));
         assert!(!output.contains("C5"));
+    }
+
+    #[test]
+    fn narrow_gpu_keeps_temperature_and_power_values_whole() {
+        let mut d = device();
+        d.temp_c = Val::Ok(70);
+        d.power_w = Val::Ok(43.8);
+        let g = GpuPanel {
+            devices: Val::Ok(vec![d]),
+        };
+        let b = render(40, 9, |f, area| {
+            gpu(f, area, &g, &[], &History::default(), &[], &Theme::off())
+        });
+        let line: String = (0..40).map(|x| b[(x, 4)].symbol()).collect();
+        assert!(line.contains("70°C"), "{line}");
+        assert!(line.contains("43.8 W"), "{line}");
+        assert!(!line.contains("pwr 4"), "{line}");
+    }
+
+    #[test]
+    fn gpu_label_leaves_the_rest_of_the_graph_in_its_gradient() {
+        let g = GpuPanel {
+            devices: Val::Ok(vec![device()]),
+        };
+        let mut h = History::default();
+        h.gpu_util.extend([1.0; 200]);
+        let t = Theme::default_truecolor();
+        let b = render(80, 9, |f, area| gpu(f, area, &g, &[], &h, &[], &t));
+        assert_eq!(b[(1, 1)].fg, t.graph_text().fg.unwrap());
+        for x in 4..51 {
+            assert!(has_braille(b[(x, 1)].symbol()));
+            assert_eq!(b[(x, 1)].fg, t.grad(Grad::Cpu, 100.0).fg.unwrap());
+        }
+    }
+
+    #[test]
+    fn cpu_height_tracks_the_actual_core_columns() {
+        let mut c = cpu_data("X925");
+        c.cores = (0..20)
+            .map(|id| Core {
+                id,
+                ..c.cores[0].clone()
+            })
+            .collect();
+        c.clusters[0].core_ids = (0..10).collect();
+        let mut efficiency = c.clusters[0].clone();
+        efficiency.kind = "A725".into();
+        efficiency.core_ids = (10..20).collect();
+        c.clusters.push(efficiency);
+        for (width, height) in [(40, 15), (80, 11), (150, 9), (300, 7)] {
+            assert_eq!(cpu_height(&c, false, width), height);
+            let b = render(width, height, |f, area| {
+                cpu(f, area, &c, &History::default(), &Theme::off())
+            });
+            let output = contents(&b);
+            for id in 0..20 {
+                assert!(
+                    output.contains(&format!("C{id:<3}")),
+                    "{width}: missing C{id}"
+                );
+            }
+            assert_eq!(cpu_height(&c, true, width), 5);
+        }
+    }
+
+    #[test]
+    fn cpu_spare_rows_separate_clusters_then_show_total_history() {
+        let mut c = cpu_data("X925");
+        let mut efficiency = c.clusters[0].clone();
+        efficiency.kind = "A725".into();
+        efficiency.core_ids = vec![0, 1];
+        let core = c.cores[0].clone();
+        c.cores.extend([0, 1].map(|id| Core { id, ..core.clone() }));
+        c.clusters.push(efficiency);
+        let mut h = History::default();
+        h.cpu_busy.extend([1.0; 200]);
+        let t = Theme::default_truecolor();
+        let base = cpu_height(&c, false, 80);
+        for spare in [0, 1, 2, 3, 5] {
+            let b = render(80, base + spare, |f, area| cpu(f, area, &c, &h, &t));
+            let line = |y| -> String { (1..79).map(|x| b[(x, y)].symbol()).collect() };
+            let second_title = if spare == 0 { 4 } else { 5 };
+            assert!(line(second_title).contains("A725 eff"));
+            if spare > 0 {
+                assert!(line(4).chars().all(|c| c == ' '));
+            }
+            let graph_height = spare.saturating_sub(1);
+            for y in 7..base + spare - 1 {
+                if graph_height >= 2 {
+                    assert!(has_braille(&line(y)), "missing total graph row {y}");
+                    let pct = 100 - u32::from(y - 7) * 100 / u32::from(graph_height);
+                    assert_eq!(b[(1, y)].fg, t.grad(Grad::Cpu, f64::from(pct)).fg.unwrap());
+                } else {
+                    assert!(!has_braille(&line(y)));
+                }
+            }
+        }
     }
 
     #[test]

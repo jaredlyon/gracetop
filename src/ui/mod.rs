@@ -30,14 +30,23 @@ pub struct App {
     theme: Theme,
     view: ProcView,
     overlay: Option<Overlay>,
+    overlay_offset: usize,
+    overlay_max_offset: usize,
+    overlay_page: usize,
 }
 
 impl App {
-    pub fn new(theme: Theme) -> App {
+    pub fn new(theme: Theme, proc_per_core: bool) -> App {
         App {
             theme,
-            view: ProcView::default(),
+            view: ProcView {
+                per_core: proc_per_core,
+                ..ProcView::default()
+            },
             overlay: None,
+            overlay_offset: 0,
+            overlay_max_offset: 0,
+            overlay_page: 1,
         }
     }
 
@@ -78,6 +87,23 @@ impl App {
         {
             return Action::None;
         }
+        if self.overlay.is_some() {
+            self.overlay_offset = match key.code {
+                KeyCode::Up => self.overlay_offset.saturating_sub(1),
+                KeyCode::Down => self
+                    .overlay_offset
+                    .saturating_add(1)
+                    .min(self.overlay_max_offset),
+                KeyCode::PageUp => self.overlay_offset.saturating_sub(self.overlay_page),
+                KeyCode::PageDown => self
+                    .overlay_offset
+                    .saturating_add(self.overlay_page)
+                    .min(self.overlay_max_offset),
+                KeyCode::Home => 0,
+                KeyCode::End => self.overlay_max_offset,
+                _ => self.overlay_offset,
+            };
+        }
         match key.code {
             KeyCode::Char('q') => Action::Quit,
             KeyCode::Char('+') | KeyCode::Char('=') => Action::Slower,
@@ -99,10 +125,12 @@ impl App {
             }
             KeyCode::Char('t') => {
                 self.overlay = (self.overlay != Some(Overlay::Thermal)).then_some(Overlay::Thermal);
+                self.overlay_offset = 0;
                 Action::None
             }
             KeyCode::Char('h' | '?') => {
                 self.overlay = (self.overlay != Some(Overlay::Help)).then_some(Overlay::Help);
+                self.overlay_offset = 0;
                 Action::None
             }
             _ => Action::None,
@@ -129,13 +157,18 @@ impl App {
         }
 
         let stacked = area.width < 100;
+        let cpu_outer_width = if stacked {
+            area.width
+        } else {
+            area.width - area.width / 2
+        };
         let gpu_height = panels::gpu_height(&s.gpu);
         let mut compact = false;
         let mut strip_height = panels::STRIP_HEIGHT;
         let mut engine_height = panels::engines_height(&s.engines).min(5);
         let process_height = 6; // Borders, header, and at least three data rows.
         let row_height = |compact| {
-            let cpu_height = panels::cpu_height(&s.cpu, compact);
+            let cpu_height = panels::cpu_height(&s.cpu, compact, cpu_outer_width);
             if stacked {
                 gpu_height.saturating_add(cpu_height)
             } else {
@@ -177,7 +210,7 @@ impl App {
         );
         let row = take_rows(&mut remaining, row_height);
         let (gpu_area, cpu_area) = if stacked {
-            let compact_cpu_height = panels::cpu_height(&s.cpu, true);
+            let compact_cpu_height = panels::cpu_height(&s.cpu, true, cpu_outer_width);
             let gpu_height = if row.height >= compact_cpu_height.saturating_add(4) {
                 gpu_height.min(row.height - compact_cpu_height)
             } else {
@@ -235,15 +268,24 @@ impl App {
             &self.view,
             h,
             &panels::alerts_for(&s.alerts, BoxKind::Proc),
+            s.cpu.cores.len().max(1),
             &self.theme,
         );
-        match self.overlay {
-            Some(Overlay::Help) => panels::help_overlay(f, area, &self.theme),
-            Some(Overlay::Thermal) => {
-                panels::thermal_overlay(f, area, &s.thermal, &s.disk, &self.theme);
+        let scroll = match self.overlay {
+            Some(Overlay::Help) => {
+                panels::help_overlay(f, area, &mut self.overlay_offset, &self.theme)
             }
-            None => {}
-        }
+            Some(Overlay::Thermal) => panels::thermal_overlay(
+                f,
+                area,
+                &s.thermal,
+                &s.disk,
+                &mut self.overlay_offset,
+                &self.theme,
+            ),
+            None => (1, 0),
+        };
+        (self.overlay_page, self.overlay_max_offset) = scroll;
     }
 }
 
@@ -451,7 +493,7 @@ mod tests {
             (KeyCode::Char('-'), KeyModifiers::NONE, Action::Faster),
             (KeyCode::Char('x'), KeyModifiers::NONE, Action::None),
         ] {
-            let mut app = App::new(Theme::off());
+            let mut app = App::new(Theme::off(), false);
             let event = KeyEvent::new(code, modifiers);
             assert_eq!(app.on_key(event), expected);
             assert_eq!(
@@ -466,7 +508,7 @@ mod tests {
 
     #[test]
     fn sort_filter_and_overlay_keys() {
-        let mut app = App::new(Theme::off());
+        let mut app = App::new(Theme::off(), false);
         for expected in [
             SortKey::Gpu,
             SortKey::Cpu,
@@ -516,7 +558,7 @@ mod tests {
         let history = History::new(HISTORY_CAP);
         for (width, height) in [(40, 12), (80, 24), (120, 40), (200, 60)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            let mut app = App::new(Theme::off());
+            let mut app = App::new(Theme::off(), false);
             terminal
                 .draw(|f| app.draw(f, &snapshot, &history, 1000))
                 .unwrap();
@@ -552,7 +594,7 @@ mod tests {
         let engines = panels::engines_height(&snapshot.engines).min(5);
         let full = 1
             + panels::memory_height(false)
-            + panels::gpu_height(&snapshot.gpu).max(panels::cpu_height(&snapshot.cpu, false))
+            + panels::gpu_height(&snapshot.gpu).max(panels::cpu_height(&snapshot.cpu, false, 60))
             + panels::STRIP_HEIGHT
             + engines
             + 6;
@@ -568,7 +610,7 @@ mod tests {
             ),
         ] {
             let mut terminal = Terminal::new(TestBackend::new(120, height)).unwrap();
-            let mut app = App::new(Theme::off());
+            let mut app = App::new(Theme::off(), false);
             terminal
                 .draw(|f| app.draw(f, &snapshot, &History::default(), 1000))
                 .unwrap();
@@ -588,6 +630,106 @@ mod tests {
                 .position(|line| line.contains("┐gpu┌"))
                 .unwrap();
             assert_eq!(gpu - 1, usize::from(panels::memory_height(compact)));
+        }
+    }
+
+    #[test]
+    fn width_aware_cpu_layout_keeps_panels_that_fit() {
+        let snapshot = snapshot();
+        for (width, height) in [(300, 33), (80, 44)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut app = App::new(Theme::off(), false);
+            terminal
+                .draw(|f| app.draw(f, &snapshot, &History::default(), 1000))
+                .unwrap();
+            let lines = rendered_lines(&terminal);
+            for title in ["┐net┌", "┐engines┌"] {
+                assert!(
+                    lines.iter().any(|line| line.contains(title)),
+                    "{title} missing at {width}×{height}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn overlay_navigation_reaches_final_smart_row_and_help_footer() {
+        let mut snapshot = snapshot();
+        snapshot.thermal.sensors = (0..35)
+            .map(|i| Sensor {
+                name: format!("sensor{i:02}"),
+                temp_c: 40.0,
+            })
+            .collect();
+        snapshot.disk.devices.push(BlockDev {
+            name: "FINAL-SMART".into(),
+            read_bytes_per_s: Val::Ok(0.0),
+            write_bytes_per_s: Val::Ok(0.0),
+            temp_c: Val::Ok(42.0),
+            smart: Val::Ok(Smart {
+                critical_warning: 0,
+                percentage_used: 2,
+                available_spare_pct: 100,
+                media_errors: 0,
+            }),
+        });
+        for (width, height) in [(40, 12), (60, 20)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut app = App::new(Theme::off(), false);
+            let history = History::default();
+            app.on_key(key(KeyCode::Char('t')));
+            terminal
+                .draw(|f| app.draw(f, &snapshot, &history, 1000))
+                .unwrap();
+            assert!(
+                !rendered_lines(&terminal)
+                    .iter()
+                    .any(|l| l.contains("FINAL-SMART"))
+            );
+            app.on_key(key(KeyCode::Down));
+            assert_eq!(app.overlay_offset, 1);
+            app.on_key(key(KeyCode::PageDown));
+            assert_eq!(app.overlay_offset, 1 + app.overlay_page);
+            app.on_key(key(KeyCode::PageUp));
+            assert_eq!(app.overlay_offset, 1);
+            app.on_key(key(KeyCode::Up));
+            app.on_key(key(KeyCode::Up));
+            assert_eq!(app.overlay_offset, 0);
+            app.on_key(key(KeyCode::End));
+            app.on_key(key(KeyCode::Down));
+            assert_eq!(app.overlay_offset, app.overlay_max_offset);
+            terminal
+                .draw(|f| app.draw(f, &snapshot, &history, 1000))
+                .unwrap();
+            assert!(
+                rendered_lines(&terminal)
+                    .iter()
+                    .any(|l| l.contains("FINAL-SMART"))
+            );
+            app.on_key(key(KeyCode::Home));
+            terminal
+                .draw(|f| app.draw(f, &snapshot, &history, 1000))
+                .unwrap();
+            assert!(
+                rendered_lines(&terminal)
+                    .iter()
+                    .any(|l| l.contains("sensor00"))
+            );
+            app.on_key(key(KeyCode::End));
+            app.on_key(key(KeyCode::Char('h')));
+            assert_eq!(app.overlay_offset, 0);
+            terminal
+                .draw(|f| app.draw(f, &snapshot, &history, 1000))
+                .unwrap();
+            app.on_key(key(KeyCode::End));
+            terminal
+                .draw(|f| app.draw(f, &snapshot, &history, 1000))
+                .unwrap();
+            assert!(
+                rendered_lines(&terminal)
+                    .iter()
+                    .any(|l| l.contains("METRICS.md"))
+            );
         }
     }
 
@@ -615,7 +757,7 @@ mod tests {
             })
             .collect();
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        let mut app = App::new(Theme::off());
+        let mut app = App::new(Theme::off(), false);
         terminal
             .draw(|f| app.draw(f, &snapshot, &History::default(), 1000))
             .unwrap();
@@ -653,7 +795,7 @@ mod tests {
             })
             .collect();
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        let mut app = App::new(Theme::off());
+        let mut app = App::new(Theme::off(), false);
         terminal
             .draw(|f| app.draw(f, &snapshot, &History::default(), 1000))
             .unwrap();
@@ -668,7 +810,7 @@ mod tests {
         let snapshot = snapshot();
         for (width, height) in [(60, 11), (39, 20)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            let mut app = App::new(Theme::off());
+            let mut app = App::new(Theme::off(), false);
             terminal
                 .draw(|f| app.draw(f, &snapshot, &History::default(), 1000))
                 .unwrap();
@@ -681,6 +823,28 @@ mod tests {
                 lines.iter().filter(|line| !line.trim().is_empty()).count(),
                 1
             );
+        }
+    }
+
+    #[test]
+    fn dashboard_process_cpu_percentage_respects_display_mode() {
+        let snapshot = snapshot();
+        for (per_core, expected) in [(false, "5.0"), (true, "100.0")] {
+            let mut terminal = Terminal::new(TestBackend::new(200, 60)).unwrap();
+            let mut app = App::new(Theme::off(), per_core);
+            terminal
+                .draw(|f| app.draw(f, &snapshot, &History::default(), 1000))
+                .unwrap();
+            let lines = rendered_lines(&terminal);
+            let header_row = lines.iter().position(|line| line.contains("CPU%")).unwrap();
+            let column = lines[header_row]
+                .chars()
+                .collect::<Vec<_>>()
+                .windows(4)
+                .position(|s| s == ['C', 'P', 'U', '%'])
+                .unwrap();
+            let cpu: String = lines[header_row + 1].chars().skip(column).take(6).collect();
+            assert_eq!(cpu.trim(), expected);
         }
     }
 }

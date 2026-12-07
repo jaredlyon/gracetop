@@ -121,6 +121,7 @@ mod tests {
                 page_size: 4096,
                 clock_ticks: 100,
                 redacted: true,
+                step_dt_ms: Vec::new(),
             },
         )
         .unwrap()
@@ -136,6 +137,7 @@ mod tests {
                 uuid: None,
                 memory_total_bytes: None,
                 memory_used_bytes: None,
+                memory_error: None,
                 util_gpu_pct: None,
                 sm_clock_mhz: None,
                 sm_clock_max_mhz: None,

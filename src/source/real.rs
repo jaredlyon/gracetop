@@ -2,8 +2,10 @@ use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::{FsStat, Host};
@@ -75,8 +77,7 @@ impl Host for RealHost {
 
     fn docker_get(&self, path: &str) -> io::Result<String> {
         let deadline = Instant::now() + Duration::from_secs(1);
-        let stream = UnixStream::connect("/var/run/docker.sock")?;
-        http_exchange(TimedStream { stream, deadline }, "docker", path, deadline)
+        docker_exchange(Path::new("/var/run/docker.sock"), path, deadline)
     }
 
     fn nvme_smart(&self, ctrl: &str) -> io::Result<Smart> {
@@ -151,6 +152,98 @@ struct NvmeAdminCmd {
     cdw15: u32,
     timeout_ms: u32,
     result: u32,
+}
+
+fn docker_exchange(socket: &Path, path: &str, deadline: Instant) -> io::Result<String> {
+    let stream = unix_connect(socket, deadline)?;
+    http_exchange(TimedStream { stream, deadline }, "docker", path, deadline)
+}
+
+fn unix_connect(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
+    // SAFETY: an all-zero sockaddr_un is valid storage before filling its family and path.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    let path = path.as_os_str().as_bytes();
+    if path.is_empty() || path.len() >= address.sun_path.len() || path.contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (slot, byte) in address.sun_path.iter_mut().zip(path) {
+        *slot = *byte as libc::c_char;
+    }
+    let address_len =
+        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path.len() + 1) as libc::socklen_t;
+    // SAFETY: socket takes integer constants and returns a fresh owned descriptor.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd is a fresh AF_UNIX stream descriptor, now exclusively owned by stream.
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    loop {
+        remaining(deadline)?;
+        // SAFETY: address is initialized and address_len covers only its family and path.
+        if unsafe {
+            libc::connect(
+                fd,
+                (&address as *const libc::sockaddr_un).cast(),
+                address_len,
+            )
+        } == 0
+        {
+            stream.set_nonblocking(false)?;
+            return Ok(stream);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        let backlog_full = error.raw_os_error() == Some(libc::EAGAIN);
+        if !backlog_full && error.raw_os_error() != Some(libc::EINPROGRESS) {
+            return Err(error);
+        }
+        loop {
+            let wait = remaining(deadline)?;
+            // AF_UNIX EAGAIN queues nothing; polling that fd reports HUP immediately.
+            // Wait briefly without an fd before retrying the nonblocking connect.
+            let wait = if backlog_full {
+                wait.min(Duration::from_millis(10))
+            } else {
+                wait
+            };
+            let mut pollfd = libc::pollfd {
+                fd: if backlog_full { -1 } else { fd },
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            let millis = wait.as_millis().saturating_add(1).min(i32::MAX as u128) as i32;
+            // SAFETY: pollfd is writable storage for exactly one poll descriptor.
+            let result = unsafe { libc::poll(&mut pollfd, 1, millis) };
+            if result < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            remaining(deadline)?;
+            if backlog_full {
+                break;
+            }
+            if result > 0 {
+                if let Some(error) = stream.take_error()? {
+                    return Err(error);
+                }
+                stream.set_nonblocking(false)?;
+                return Ok(stream);
+            }
+        }
+    }
 }
 
 fn remaining(deadline: Instant) -> io::Result<Duration> {
@@ -351,6 +444,73 @@ mod tests {
             Instant::now() + Duration::from_secs(1),
         )
     }
+    #[test]
+    fn docker_exchange_connects_and_preserves_http_framing() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("docker.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            assert_eq!(request, "GET /containers/json HTTP/1.1\r\n");
+            loop {
+                let mut header = String::new();
+                assert_ne!(reader.read_line(&mut header).unwrap(), 0);
+                if header == "\r\n" {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]")
+                .unwrap();
+        });
+        let response = docker_exchange(
+            &path,
+            "/containers/json",
+            Instant::now() + Duration::from_secs(1),
+        );
+        server.join().unwrap();
+        assert_eq!(response.unwrap(), "[]");
+        assert_eq!(
+            unix_connect(
+                &dir.path().join("missing.sock"),
+                Instant::now() + Duration::from_secs(1)
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn docker_connect_full_backlog_obeys_deadline() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("docker.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        // SAFETY: the descriptor belongs to a live listener; a zero backlog is valid.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let _queued = UnixStream::connect(&path).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            listener.accept().unwrap();
+        });
+        let start = Instant::now();
+        let result = docker_exchange(&path, "/containers/json", start + Duration::from_millis(50));
+        let elapsed = start.elapsed();
+        release.join().unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(elapsed < Duration::from_millis(250), "{elapsed:?}");
+    }
+
     #[test]
     fn nvme_command_layout() {
         assert_eq!(std::mem::size_of::<NvmeAdminCmd>(), 72);

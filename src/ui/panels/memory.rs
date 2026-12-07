@@ -82,6 +82,26 @@ fn headroom(m: &Memory, width: u16, t: &Theme) -> Line<'static> {
         Val::Ok(n) if n > 0 => format!(" · OOM kills {n}"),
         _ => String::new(),
     };
+    if spans.iter().map(Span::width).sum::<usize>() + Line::raw(&oom).width() > usize::from(width) {
+        // Keep the complete signed residual and available value ahead of ledger details.
+        drop(spans.drain(..2));
+        if spans.iter().map(Span::width).sum::<usize>() + Line::raw(&oom).width()
+            > usize::from(width)
+        {
+            spans[0].content = format!(
+                "{}{}{}",
+                Seg::Unaccounted.fill(),
+                if l.unaccounted_bytes < 0 { "-" } else { "" },
+                compact_bytes(l.unaccounted_bytes.unsigned_abs()),
+            )
+            .into();
+            spans[1].content = format!(
+                " · avail {}",
+                val(&m.available_bytes, |b| compact_bytes(*b))
+            )
+            .into();
+        }
+    }
     let coverage = match &l.gpu_bytes {
         Val::Unavailable(reason) => format!("GPU n/a ({reason})"),
         Val::Ok(_) if l.gpu_coverage.complete => format!(
@@ -93,7 +113,7 @@ fn headroom(m: &Memory, width: u16, t: &Theme) -> Line<'static> {
             l.gpu_coverage.note.as_deref().unwrap_or("coverage unknown"),
         ),
     };
-    let optional = [
+    let mut optional = [
         format!(
             " · big blocks {} (≥{})",
             val(&m.large_free_bytes, |b| compact_bytes(*b)),
@@ -104,10 +124,7 @@ fn headroom(m: &Memory, width: u16, t: &Theme) -> Line<'static> {
             val(&m.lowest_available, |low| format!(
                 "{}@{}",
                 compact_bytes(low.bytes),
-                local_time(low.at_unix_ms)
-                    .chars()
-                    .take(5)
-                    .collect::<String>(),
+                local_time(low.at_unix_ms),
             )),
         ),
         format!(
@@ -119,8 +136,22 @@ fn headroom(m: &Memory, width: u16, t: &Theme) -> Line<'static> {
     ];
     let mut used = spans.iter().map(Span::width).sum::<usize>() + Line::raw(&oom).width();
     let mut kept = 0;
-    for text in &optional {
-        let extra = Line::raw(text.as_str()).width();
+    for (index, text) in optional.iter_mut().enumerate() {
+        let mut extra = Line::raw(text.as_str()).width();
+        if index == 1 && used + extra > usize::from(width) {
+            *text = format!(
+                " · low {}",
+                val(&m.lowest_available, |low| format!(
+                    "{}@{}",
+                    compact_bytes(low.bytes),
+                    local_time(low.at_unix_ms)
+                        .chars()
+                        .take(5)
+                        .collect::<String>(),
+                )),
+            );
+            extra = Line::raw(text.as_str()).width();
+        }
         if used + extra > usize::from(width) {
             break;
         }
@@ -524,6 +555,59 @@ mod tests {
             assert!(top.contains(text));
         }
         assert!(row(&render(80, 8, &sample(), &[]), 0).contains("mem"));
+    }
+
+    #[test]
+    fn minimum_width_keeps_signed_residual_and_available_complete() {
+        let mut m = sample();
+        for residual in [4 << 30, -(4 << 30)] {
+            m.ledger.unaccounted_bytes = residual;
+            for height in [3, 6, 12] {
+                let buffer = render(40, height, &m, &[]);
+                let last = row(&buffer, height - 2);
+                let signed = if residual < 0 { "-4.0G" } else { "4.0G" };
+                assert!(last.contains(&format!("?unaccounted {signed}")), "{last}");
+                assert!(last.contains("available 40.0G"), "{last}");
+            }
+        }
+    }
+
+    #[test]
+    fn minimum_width_keeps_headroom_values_with_oom_count() {
+        let mut m = sample();
+        m.pressure.oom_kills_since_start = Val::Ok(2);
+        for residual in [4 << 30, -(4 << 30)] {
+            m.ledger.unaccounted_bytes = residual;
+            let last = row(&render(40, 6, &m, &[]), 4);
+            let signed = if residual < 0 { "-4.0G" } else { "4.0G" };
+            assert!(last.contains(&format!("?{signed}")), "{last}");
+            assert!(last.contains("avail 40.0G"), "{last}");
+            assert!(last.contains("OOM kills 2"), "{last}");
+        }
+    }
+
+    #[test]
+    fn low_water_time_uses_seconds_only_when_they_fit() {
+        let mut m = sample();
+        m.lowest_available = Val::Ok(LowWater {
+            bytes: 32 << 30,
+            at_unix_ms: 37_000,
+        });
+        let t = Theme::off();
+        let full = format!("low 32.0G@{}", local_time(37_000));
+        let wide = headroom(&m, 300, &t).to_string();
+        assert!(wide.contains(&full), "{wide}");
+        let short = format!(
+            "low 32.0G@{}",
+            local_time(37_000).chars().take(5).collect::<String>()
+        );
+        let end = Line::raw(&wide[..wide.find(&full).unwrap() + full.len()]).width();
+        for width in [end - 3, end - 1] {
+            let line = headroom(&m, width as u16, &t).to_string();
+            assert!(line.contains(&short), "{line}");
+            assert!(!line.contains(&full), "{line}");
+            assert!(Line::raw(line).width() <= width);
+        }
     }
 
     #[test]

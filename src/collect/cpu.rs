@@ -9,6 +9,7 @@ use crate::source::Host;
 struct Ticks {
     busy: u64,
     total: u64,
+    counters: [u64; 8],
 }
 
 pub struct CpuCollector {
@@ -162,7 +163,14 @@ fn parse_stat(text: &str) -> BTreeMap<String, Ticks> {
                 .into_iter()
                 .try_fold(0_u64, |sum, index| sum.checked_add(values[index]))?;
             let total = busy.checked_add(values[3])?.checked_add(values[4])?;
-            Some((name.into(), Ticks { busy, total }))
+            Some((
+                name.into(),
+                Ticks {
+                    busy,
+                    total,
+                    counters: values,
+                },
+            ))
         })
         .collect()
 }
@@ -171,6 +179,14 @@ fn busy_pct(previous: Option<&Ticks>, current: Ticks) -> Val<f64> {
     let Some(previous) = previous else {
         return Val::na("warming up");
     };
+    if current
+        .counters
+        .iter()
+        .zip(previous.counters)
+        .any(|(current, previous)| *current < previous)
+    {
+        return Val::na("warming up");
+    }
     match (
         current.busy.checked_sub(previous.busy),
         current.total.checked_sub(previous.total),
@@ -304,6 +320,38 @@ mod tests {
     }
 
     #[test]
+    fn decreasing_iowait_invalidates_total_core_and_cluster_until_next_interval() {
+        let cfg = Config::default();
+        let ctx = Ctx {
+            now_unix_ms: 0,
+            dt_secs: Some(1.0),
+            cfg: &cfg,
+        };
+        let mut host = FakeHost(BTreeMap::from([(
+            "/proc/stat".into(),
+            "cpu 100 0 0 100 100 0 0 0\ncpu0 100 0 0 100 100 0 0 0".into(),
+        )]));
+        let mut collector = CpuCollector::new();
+        collector.sample(&host, &ctx);
+        host.0.insert(
+            "/proc/stat".into(),
+            "cpu 110 0 0 110 95 0 0 0\ncpu0 110 0 0 110 95 0 0 0".into(),
+        );
+        let reset = collector.sample(&host, &ctx);
+        assert!(matches!(reset.total_pct, Val::Unavailable(_)));
+        assert!(matches!(reset.cores[0].busy_pct, Val::Unavailable(_)));
+        assert!(matches!(reset.clusters[0].busy_pct, Val::Unavailable(_)));
+        host.0.insert(
+            "/proc/stat".into(),
+            "cpu 120 0 0 120 95 0 0 0\ncpu0 120 0 0 120 95 0 0 0".into(),
+        );
+        let recovered = collector.sample(&host, &ctx);
+        assert_eq!(recovered.total_pct, Val::Ok(50.0));
+        assert_eq!(recovered.cores[0].busy_pct, Val::Ok(50.0));
+        assert_eq!(recovered.clusters[0].busy_pct, Val::Ok(50.0));
+    }
+
+    #[test]
     fn unsupported_and_reset_data_stays_unavailable() {
         assert_eq!(core_kind("0x410fd4f0"), Some("part 0xd4f".into()));
         assert_eq!(core_kind("garbage"), None);
@@ -311,18 +359,9 @@ mod tests {
             parse_stat("cpu0 1 2 invalid 4\ncpu1 1 2 3\ncpu2 18446744073709551615 1 0 0")
                 .is_empty()
         );
-        let old = Ticks {
-            busy: 100,
-            total: 200,
-        };
+        let old = parse_stat("cpu 100 0 0 100")["cpu"];
         assert_eq!(
-            busy_pct(
-                Some(&old),
-                Ticks {
-                    busy: 99,
-                    total: 201
-                }
-            ),
+            busy_pct(Some(&old), parse_stat("cpu 99 0 0 102")["cpu"]),
             Val::na("warming up")
         );
         assert_eq!(busy_pct(Some(&old), old), Val::na("warming up"));

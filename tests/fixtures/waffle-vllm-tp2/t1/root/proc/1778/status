@@ -20,16 +20,16 @@ VmSize:	    5080 kB
 VmLck:	       0 kB
 VmPin:	       0 kB
 VmHWM:	    2804 kB
-VmRSS:	    2404 kB
-RssAnon:	     348 kB
-RssFile:	    2056 kB
+VmRSS:	    2368 kB
+RssAnon:	     328 kB
+RssFile:	    2040 kB
 RssShmem:	       0 kB
 VmData:	     448 kB
 VmStk:	     132 kB
 VmExe:	     144 kB
 VmLib:	    3928 kB
 VmPTE:	      52 kB
-VmSwap:	      24 kB
+VmSwap:	      44 kB
 HugetlbPages:	       0 kB
 CoreDumping:	0
 THP_enabled:	1

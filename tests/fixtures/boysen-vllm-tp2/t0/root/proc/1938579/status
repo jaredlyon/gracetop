@@ -1,0 +1,59 @@
+Name:	cups-browsed
+Umask:	0022
+State:	S (sleeping)
+Tgid:	1938579
+Ngid:	0
+Pid:	1938579
+PPid:	1
+TracerPid:	0
+Uid:	124	124	124	124
+Gid:	123	123	123	123
+FDSize:	512
+Groups:	123 
+NStgid:	1938579
+NSpid:	1938579
+NSpgid:	1938579
+NSsid:	1938579
+Kthread:	0
+VmPeak:	  338044 kB
+VmSize:	  272508 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	   18904 kB
+VmRSS:	   18904 kB
+RssAnon:	    3032 kB
+RssFile:	   15872 kB
+RssShmem:	       0 kB
+VmData:	   26736 kB
+VmStk:	     132 kB
+VmExe:	     176 kB
+VmLib:	   41084 kB
+VmPTE:	     176 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xffffffffffffff
+Threads:	4
+SigQ:	0/512927
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	0000000000000000
+SigIgn:	0000000000001000
+SigCgt:	0000000100004a02
+CapInh:	0000000000000400
+CapPrm:	0000000000000400
+CapEff:	0000000000000400
+CapBnd:	000001ffffffffff
+CapAmb:	0000000000000400
+NoNewPrivs:	0
+Seccomp:	0
+Seccomp_filters:	0
+Speculation_Store_Bypass:	thread vulnerable
+SpeculationIndirectBranch:	unknown
+Cpus_allowed:	fffff
+Cpus_allowed_list:	0-19
+Mems_allowed:	00000000,00000001
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	33385
+nonvoluntary_ctxt_switches:	14

@@ -11,7 +11,7 @@ use ratatui::widgets::Paragraph;
 
 use crate::model::{Alert, Engine, History, Level, Process, Val};
 
-use super::{amount, box_level, draw_alert_tabs, integer, rounded};
+use super::{box_level, compact_bytes, draw_alert_tabs, integer, rounded};
 use crate::ui::draw::{TabPos, autoscale, btop_box, meter, mini_graph, tab, visible_samples};
 use crate::ui::format::{ProcView, SortKey, bytes, val};
 use crate::ui::theme::{BoxKind, Grad, Seg, Theme};
@@ -121,7 +121,10 @@ pub fn engines(f: &mut Frame, area: Rect, e: &[Engine], h: &History, t: &Theme) 
             continue;
         }
         x += 2;
-        let samples = h.engine_gen_tps.get(&engine.port).unwrap_or(&empty);
+        let samples = h
+            .engine_gen_tps
+            .get(&(engine.port, engine.kind.clone()))
+            .unwrap_or(&empty);
         let (samples, _) = autoscale(samples, visible_samples(16, t), 1.0);
         mini_graph(
             f.buffer_mut(),
@@ -189,6 +192,7 @@ fn cpu_sample(value: f64) -> f64 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn processes(
     f: &mut Frame,
     area: Rect,
@@ -196,6 +200,7 @@ pub fn processes(
     view: &ProcView,
     h: &History,
     alerts: &[&Alert],
+    ncores: usize,
     t: &Theme,
 ) {
     if area.width < 3 || area.height < 2 {
@@ -241,8 +246,19 @@ pub fn processes(
         return;
     }
 
-    // Keep the old peak-column thresholds; CMD gives up space before fixed columns.
-    let shown = [
+    let mut rows = visible_processes(p, view);
+    rows.truncate(usize::from(inner.height.saturating_sub(1)));
+    let cpu_divisor = if view.per_core {
+        1.0
+    } else {
+        ncores.max(1) as f64
+    };
+    let format_bytes: fn(u64) -> String = if inner.width < 88 {
+        compact_bytes
+    } else {
+        bytes
+    };
+    let mut shown = [
         true,
         true,
         true,
@@ -256,14 +272,59 @@ pub fn processes(
         true,
         true,
     ];
-    let widths = [7, 9, 22, 6, 5, 9, 9, 9, 9, 10, 13, 0];
-    let columns = Layout::horizontal(widths.into_iter().zip(shown).filter_map(|(width, shown)| {
-        shown.then_some(if width == 0 {
-            Constraint::Min(0)
-        } else {
-            Constraint::Length(width)
-        })
-    }))
+    let mut widths = [7, 9, 8, 6, 5, 5, 9, 5, 9, 9, 13, 0];
+    for process in &rows {
+        widths[0] = widths[0].max((process.pid.max(1).ilog10() + 1) as u16);
+        widths[3] = widths[3]
+            .max(val(&process.cpu_pct, |v| format!("{:.1}", v / cpu_divisor)).len() as u16);
+        for (index, value) in [
+            (5, process.rss_bytes),
+            (6, process.peak_rss_bytes),
+            (
+                7,
+                process.gpu_bytes.as_ref().and_then(Val::get).unwrap_or(0),
+            ),
+            (8, process.peak_gpu_bytes.unwrap_or(0)),
+            (9, process.footprint_bytes),
+        ] {
+            widths[index] = widths[index].max(format_bytes(value).len() as u16);
+        }
+    }
+    let used = |widths: &[u16; 12], shown: &[bool; 12]| {
+        widths
+            .iter()
+            .zip(shown)
+            .filter(|(_, show)| **show)
+            .map(|(width, _)| width + 1)
+            .sum::<u16>()
+            .saturating_sub(1)
+    };
+    // Omit optional columns before allowing fixed identity/value columns to shrink.
+    for index in [11, 10, 1, 6, 8, 4, 9, 5, 7] {
+        if used(&widths, &shown) <= inner.width {
+            break;
+        }
+        shown[index] = false;
+    }
+    widths[2] = widths[2].saturating_sub(used(&widths, &shown).saturating_sub(inner.width));
+    shown[2] = widths[2] > 0;
+    for index in [3, 0] {
+        if used(&widths, &shown) > inner.width {
+            shown[index] = false;
+        }
+    }
+    let spare = inner.width.saturating_sub(used(&widths, &shown));
+    if shown[2] {
+        widths[2] += spare.min(22 - widths[2]);
+    }
+    widths[11] = inner.width.saturating_sub(used(&widths, &shown));
+    shown[11] &= widths[11] > 0;
+    let columns = Layout::horizontal(
+        widths
+            .into_iter()
+            .zip(shown)
+            .filter_map(|(width, shown)| shown.then_some(Constraint::Length(width))),
+    )
     .spacing(1)
     .split(Rect::new(inner.x, inner.y, inner.width, 1));
     let headings = [
@@ -289,8 +350,7 @@ pub fn processes(
         f.render_widget(Paragraph::new(heading).style(t.title()), *cell);
     }
 
-    let mut rows = visible_processes(p, view);
-    rows.truncate(usize::from(inner.height.saturating_sub(1)));
+    let format_gpu = |value: &Val<u64>| val(value, |v| format_bytes(*v));
     let max_footprint = rows
         .iter()
         .map(|p| p.footprint_bytes)
@@ -319,32 +379,36 @@ pub fn processes(
             (process.user.clone(), base),
             (name, base),
             (
-                val(&process.cpu_pct, |v| format!("{v:.1}")),
+                val(&process.cpu_pct, |v| format!("{:.1}", v / cpu_divisor)),
                 process
                     .cpu_pct
                     .get()
-                    .map(|v| t.grad(Grad::Process, v.min(100.0)))
+                    .map(|v| t.grad(Grad::Process, (v / cpu_divisor).min(100.0)))
                     .unwrap_or(base),
             ),
             (String::new(), base),
             (
-                bytes(process.rss_bytes),
+                format_bytes(process.rss_bytes),
                 t.grad(
                     Grad::Process,
                     process.rss_bytes as f64 / max_footprint * 100.0,
                 ),
             ),
-            (bytes(process.peak_rss_bytes), base),
+            (format_bytes(process.peak_rss_bytes), base),
             (
-                process.gpu_bytes.as_ref().map(amount).unwrap_or_default(),
+                process
+                    .gpu_bytes
+                    .as_ref()
+                    .map(format_gpu)
+                    .unwrap_or_default(),
                 t.seg(Seg::Gpu),
             ),
             (
-                process.peak_gpu_bytes.map(bytes).unwrap_or_default(),
+                process.peak_gpu_bytes.map(format_bytes).unwrap_or_default(),
                 t.seg(Seg::Gpu),
             ),
             (
-                bytes(process.footprint_bytes),
+                format_bytes(process.footprint_bytes),
                 t.grad(
                     Grad::Process,
                     process.footprint_bytes as f64 / max_footprint * 100.0,
@@ -367,8 +431,11 @@ pub fn processes(
                     .get(&(process.pid, process.start_ticks))
                     .unwrap_or(&empty);
                 let adjusted;
-                let samples = if samples.iter().any(|v| cpu_sample(*v) != *v) {
-                    adjusted = samples.iter().map(|v| cpu_sample(*v)).collect();
+                let samples = if samples.iter().any(|v| cpu_sample(*v / cpu_divisor) != *v) {
+                    adjusted = samples
+                        .iter()
+                        .map(|v| cpu_sample(*v / cpu_divisor))
+                        .collect();
                     &adjusted
                 } else {
                     samples
@@ -430,6 +497,110 @@ mod tests {
     }
 
     #[test]
+    fn narrow_process_tables_keep_complete_pids_and_memory_units() {
+        let p = [
+            process(
+                3_232_763,
+                "worker-a",
+                Some(Val::Ok(77_202_037_145)),
+                Val::Ok(20.0),
+                2 << 30,
+            ),
+            process(
+                3_232_764,
+                "worker-b",
+                Some(Val::Ok(77_202_037_145)),
+                Val::Ok(10.0),
+                2 << 30,
+            ),
+            process(
+                3_232_765,
+                "worker-c",
+                Some(Val::Ok(77_202_037_145)),
+                Val::Ok(5.0),
+                2 << 30,
+            ),
+        ];
+        for (width, height) in [(60, 20), (40, 12)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|f| {
+                    processes(
+                        f,
+                        f.area(),
+                        &p,
+                        &ProcView::default(),
+                        &History::default(),
+                        &[],
+                        20,
+                        &Theme::off(),
+                    )
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let headings = row(buf, 1);
+            for (i, process) in p.iter().enumerate() {
+                let rendered = row(buf, i as u16 + 2);
+                assert_eq!(
+                    rendered.trim_start_matches('│').split_whitespace().next(),
+                    Some(process.pid.to_string().as_str()),
+                    "{rendered}"
+                );
+                assert!(rendered.contains(&process.name), "{rendered}");
+                for (heading, value) in [("GPU", "71.9G"), ("RSS", "2.0G")] {
+                    if headings.split_whitespace().any(|s| s == heading) {
+                        assert!(rendered.contains(value), "{rendered}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn process_cpu_display_and_graph_share_whole_cpu_scale() {
+        let p = [process(7, "worker", None, Val::Ok(201.8), 0)];
+        let mut h = History::default();
+        h.proc_cpu.insert((7, 1), VecDeque::from([2.018; 10]));
+        for (per_core, ncores, number, sample) in [
+            (false, 20, "10.1", 0.1009),
+            (true, 20, "201.8", 1.0),
+            (false, 0, "201.8", 1.0),
+        ] {
+            let view = ProcView {
+                per_core,
+                ..Default::default()
+            };
+            let t = Theme::off();
+            let mut terminal = Terminal::new(TestBackend::new(200, 5)).unwrap();
+            terminal
+                .draw(|f| processes(f, f.area(), &p, &view, &h, &[], ncores, &t))
+                .unwrap();
+            let rendered = row(terminal.backend().buffer(), 2);
+            assert!(row(terminal.backend().buffer(), 1).contains("CPU%"));
+            assert!(
+                rendered.split_whitespace().any(|s| s == number),
+                "{rendered}"
+            );
+            let mut expected = Buffer::empty(Rect::new(0, 0, 5, 1));
+            mini_graph(
+                &mut expected,
+                Rect::new(0, 0, 5, 1),
+                &VecDeque::from([sample; 10]),
+                Grad::Process,
+                &t,
+            );
+            let expected: String = expected.content.iter().map(|c| c.symbol()).collect();
+            let actual: String = rendered
+                .chars()
+                .filter(|c| ('\u{2800}'..='\u{28ff}').contains(c))
+                .collect();
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(p[0].cpu_pct.get(), Some(201.8));
+        assert_eq!(h.proc_cpu[&(7, 1)][0], 2.018);
+    }
+
+    #[test]
     fn process_filter_and_all_sort_orders() {
         let mut p = vec![
             process(40, "low", None, Val::Ok(5.0), 500),
@@ -477,6 +648,7 @@ mod tests {
                         &view,
                         &History::default(),
                         &[],
+                        1,
                         &Theme::off(),
                     )
                 })
@@ -526,6 +698,7 @@ mod tests {
                     &view,
                     &History::default(),
                     &[],
+                    1,
                     &Theme::off(),
                 )
             })
@@ -557,6 +730,7 @@ mod tests {
                     &ProcView::default(),
                     &h,
                     &[&alert],
+                    1,
                     &Theme::off(),
                 )
             })
@@ -588,6 +762,7 @@ mod tests {
                         &ProcView::default(),
                         &History::default(),
                         &[],
+                        1,
                         &Theme::off(),
                     )
                 })
@@ -624,7 +799,8 @@ mod tests {
         });
         e.push(ollama);
         let mut h = History::default();
-        h.engine_gen_tps.insert(8000, VecDeque::from([21.0, 42.0]));
+        h.engine_gen_tps
+            .insert((8000, "vllm".into()), VecDeque::from([21.0, 42.0]));
         let mut terminal = Terminal::new(TestBackend::new(180, engines_height(&e))).unwrap();
         terminal
             .draw(|f| engines(f, f.area(), &e, &h, &Theme::off()))
@@ -657,6 +833,7 @@ mod tests {
                             &ProcView::default(),
                             &History::default(),
                             &[],
+                            1,
                             &Theme::default_truecolor(),
                         );
                         engines(
