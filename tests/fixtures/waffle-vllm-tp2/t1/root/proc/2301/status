@@ -1,0 +1,59 @@
+Name:	tailscaled
+Umask:	0022
+State:	S (sleeping)
+Tgid:	2301
+Ngid:	0
+Pid:	2301
+PPid:	1
+TracerPid:	0
+Uid:	0	0	0	0
+Gid:	0	0	0	0
+FDSize:	512
+Groups:	 
+NStgid:	2301
+NSpid:	2301
+NSpgid:	2301
+NSsid:	2301
+Kthread:	0
+VmPeak:	 1358168 kB
+VmSize:	 1358168 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	   51160 kB
+VmRSS:	   47200 kB
+RssAnon:	   22216 kB
+RssFile:	   24984 kB
+RssShmem:	       0 kB
+VmData:	  109816 kB
+VmStk:	     132 kB
+VmExe:	   11592 kB
+VmLib:	       8 kB
+VmPTE:	     224 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xffffffffffffff
+Threads:	24
+SigQ:	3/512927
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	0000000000000000
+SigIgn:	0000000000001000
+SigCgt:	fffffffd7fc1eeff
+CapInh:	0000000000000000
+CapPrm:	000001ffffffffff
+CapEff:	000001ffffffffff
+CapBnd:	000001ffffffffff
+CapAmb:	0000000000000000
+NoNewPrivs:	0
+Seccomp:	0
+Seccomp_filters:	0
+Speculation_Store_Bypass:	thread vulnerable
+SpeculationIndirectBranch:	unknown
+Cpus_allowed:	fffff
+Cpus_allowed_list:	0-19
+Mems_allowed:	00000000,00000001
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	71767
+nonvoluntary_ctxt_switches:	611

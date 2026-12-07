@@ -1,0 +1,59 @@
+Name:	sshd
+Umask:	0002
+State:	S (sleeping)
+Tgid:	3409943
+Ngid:	0
+Pid:	3409943
+PPid:	7249
+TracerPid:	0
+Uid:	0	0	0	0
+Gid:	0	0	0	0
+FDSize:	64
+Groups:	 
+NStgid:	3409943
+NSpid:	3409943
+NSpgid:	3409943
+NSsid:	3409943
+Kthread:	0
+VmPeak:	   16700 kB
+VmSize:	   16576 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	    9112 kB
+VmRSS:	    9112 kB
+RssAnon:	    1472 kB
+RssFile:	    7640 kB
+RssShmem:	       0 kB
+VmData:	    1228 kB
+VmStk:	     272 kB
+VmExe:	     856 kB
+VmLib:	   10248 kB
+VmPTE:	      72 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xffffffffffffff
+Threads:	1
+SigQ:	3/512927
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	0000000000000000
+SigIgn:	0000000001001000
+SigCgt:	0000000000004003
+CapInh:	0000000000000000
+CapPrm:	000001ffffffffff
+CapEff:	000001ffffffffff
+CapBnd:	000001ffffffffff
+CapAmb:	0000000000000000
+NoNewPrivs:	0
+Seccomp:	0
+Seccomp_filters:	0
+Speculation_Store_Bypass:	thread vulnerable
+SpeculationIndirectBranch:	unknown
+Cpus_allowed:	fffff
+Cpus_allowed_list:	0-19
+Mems_allowed:	00000000,00000001
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	29
+nonvoluntary_ctxt_switches:	1

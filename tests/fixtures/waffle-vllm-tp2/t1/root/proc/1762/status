@@ -1,0 +1,59 @@
+Name:	dashboard-servi
+Umask:	0022
+State:	S (sleeping)
+Tgid:	1762
+Ngid:	0
+Pid:	1762
+PPid:	1
+TracerPid:	0
+Uid:	127	127	127	127
+Gid:	126	126	126	126
+FDSize:	128
+Groups:	126 
+NStgid:	1762
+NSpid:	1762
+NSpgid:	1762
+NSsid:	1762
+Kthread:	0
+VmPeak:	 1839100 kB
+VmSize:	 1839100 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	   13456 kB
+VmRSS:	   12088 kB
+RssAnon:	    2216 kB
+RssFile:	    9872 kB
+RssShmem:	       0 kB
+VmData:	  106788 kB
+VmStk:	     132 kB
+VmExe:	    9260 kB
+VmLib:	    1804 kB
+VmPTE:	     188 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xffffffffffffff
+Threads:	9
+SigQ:	0/512927
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	fffffffc3bba3a00
+SigIgn:	0000000000000000
+SigCgt:	fffffffd7fc1feff
+CapInh:	0000000000000000
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	000001ffffffffff
+CapAmb:	0000000000000000
+NoNewPrivs:	0
+Seccomp:	0
+Seccomp_filters:	0
+Speculation_Store_Bypass:	thread vulnerable
+SpeculationIndirectBranch:	unknown
+Cpus_allowed:	fffff
+Cpus_allowed_list:	0-19
+Mems_allowed:	00000000,00000001
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	125
+nonvoluntary_ctxt_switches:	2

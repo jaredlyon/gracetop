@@ -1,0 +1,47 @@
+[package]
+name = "gracetop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Read-only terminal monitor for NVIDIA GB10 / DGX Spark unified memory"
+license = "Apache-2.0"
+repository = "https://github.com/jaredlyon/gracetop"
+homepage = "https://github.com/jaredlyon/gracetop"
+readme = "README.md"
+keywords = ["dgx-spark", "gb10", "nvml", "tui", "monitor"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+clap_mangen = "0.2"
+libc = "0.2.191"
+nvml-wrapper = "0.13.0"
+ratatui = "0.30.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.156"
+toml = "1.2.3"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.dist]
+inherits = "release"
+
+[package.metadata.deb]
+maintainer = "Jared Lyon <jaredalyon@gmail.com>"
+section = "utils"
+depends = "$auto"
+extended-description = """A read-only Linux terminal monitor for NVIDIA GB10 and DGX Spark.
+Reconciles the shared CPU/GPU memory pool with an explicit unaccounted residual,
+and shows GPU, CPU, network, disk, thermal, process and inference-engine metrics.
+Runs without root; unavailable measurements are labelled rather than guessed."""
+assets = [
+    ["target/release/gracetop", "usr/bin/", "755"],
+    ["README.md", "usr/share/doc/gracetop/", "644"],
+    ["target/gracetop.1", "usr/share/man/man1/", "644"],
+]

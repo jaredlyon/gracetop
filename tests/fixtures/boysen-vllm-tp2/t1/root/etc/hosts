@@ -1,0 +1,7 @@
+127.0.0.1       localhost
+127.0.0.1       gracetop-host
+
+192.0.2.11 host-1
+192.0.2.12 host-2
+192.0.2.2 host-3
+192.0.2.13 host-4

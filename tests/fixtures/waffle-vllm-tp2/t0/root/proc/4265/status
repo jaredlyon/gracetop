@@ -1,0 +1,59 @@
+Name:	lxcfs
+Umask:	0022
+State:	S (sleeping)
+Tgid:	4265
+Ngid:	0
+Pid:	4265
+PPid:	1
+TracerPid:	0
+Uid:	0	0	0	0
+Gid:	0	0	0	0
+FDSize:	64
+Groups:	 
+NStgid:	4265
+NSpid:	4265
+NSpgid:	3058
+NSsid:	3058
+Kthread:	0
+VmPeak:	  751716 kB
+VmSize:	  751708 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	    3352 kB
+VmRSS:	    3352 kB
+RssAnon:	    1644 kB
+RssFile:	    1708 kB
+RssShmem:	       0 kB
+VmData:	   94564 kB
+VmStk:	     132 kB
+VmExe:	      32 kB
+VmLib:	    2328 kB
+VmPTE:	     140 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xffffffffffffff
+Threads:	11
+SigQ:	3/512927
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	0000000000000000
+SigIgn:	0000000000000006
+SigCgt:	000000010020dee9
+CapInh:	0000000000000000
+CapPrm:	000001ffffffffff
+CapEff:	000001ffffffffff
+CapBnd:	000001ffffffffff
+CapAmb:	0000000000000000
+NoNewPrivs:	0
+Seccomp:	0
+Seccomp_filters:	0
+Speculation_Store_Bypass:	thread vulnerable
+SpeculationIndirectBranch:	unknown
+Cpus_allowed:	fffff
+Cpus_allowed_list:	0-19
+Mems_allowed:	00000000,00000001
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	8
+nonvoluntary_ctxt_switches:	1
