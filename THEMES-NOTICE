@@ -1,0 +1,152 @@
+gracetop bundled themes
+=======================
+
+This distribution includes theme files obtained from btop:
+https://github.com/aristocratos/btop
+
+btop source revision:
+81e59d7b183c2fafc0b692b6c65b075279986a31
+
+The btop theme contributions are distributed under the Apache License,
+Version 2.0. A copy is included in LICENSES/btop-Apache-2.0.txt.
+
+The original theme headers are retained in the bundled files. Additional
+palette attribution and licensing information appears below. Applicable
+upstream license texts and copyright notices are included in LICENSES.
+
+Theme and project names identify the origin of the included material.
+No affiliation with or endorsement by their authors is claimed.
+This notice does not modify any applicable license.
+
+The source files below are embedded from src/ui/themes/. First-add lines
+were obtained from btop's full git history with:
+git log --diff-filter=A --format='%h %an %ad' -- themes/<filename>
+Git author names identify commits, not necessarily copyright ownership.
+
+File: themes/dracula.theme
+btop source: https://github.com/aristocratos/btop/blob/81e59d7b183c2fafc0b692b6c65b075279986a31/themes/dracula.theme
+First-add commit / author / date: 3a783ae aristocratos Sun Jun 20 22:07:04 2021 +0200
+Original header credits:
+(No author or credit header in the upstream file.)
+Palette: Dracula
+Palette source: https://github.com/dracula/dracula-theme
+Palette license: MIT
+Palette copyright: Copyright (c) 2023 Dracula Theme
+License copy: LICENSES/dracula-MIT.txt
+Modifications by gracetop: None.
+
+File: themes/nord.theme
+btop source: https://github.com/aristocratos/btop/blob/81e59d7b183c2fafc0b692b6c65b075279986a31/themes/nord.theme
+First-add commit / author / date: 3a783ae aristocratos Sun Jun 20 22:07:04 2021 +0200
+Original header credits:
+#Bashtop theme with nord palette (https://www.nordtheme.com)
+#by Justin Zobel <justin.zobel@gmail.com>
+Palette: Nord
+Palette source: https://github.com/nordtheme/nord
+Palette license: MIT
+Palette copyright: Copyright (c) 2016-present Sven Greb <development@svengreb.de> (https://www.svengreb.de)
+License copy: LICENSES/nord-MIT.txt
+Modifications by gracetop: None.
+
+File: themes/gruvbox_dark.theme
+btop source: https://github.com/aristocratos/btop/blob/81e59d7b183c2fafc0b692b6c65b075279986a31/themes/gruvbox_dark.theme
+First-add commit / author / date: 3a783ae aristocratos Sun Jun 20 22:07:04 2021 +0200
+Original header credits:
+#Bashtop gruvbox (https://github.com/morhetz/gruvbox) theme
+#by BachoSeven
+Palette: Gruvbox
+Palette source: https://github.com/morhetz/gruvbox
+Palette license: MIT/X11 (declared in the upstream README)
+Palette author: Author: morhetz <morhetz@gmail.com>
+License copy: LICENSES/gruvbox-MIT-X11.txt (complete upstream README and source author notice; upstream has no separate LICENSE file)
+Modifications by gracetop: None.
+
+File: themes/tokyo-night.theme
+btop source: https://github.com/aristocratos/btop/blob/81e59d7b183c2fafc0b692b6c65b075279986a31/themes/tokyo-night.theme
+First-add commit / author / date: 7eae5fc Pascal Jäger Sun May 22 13:05:39 2022 +0200
+Original header credits:
+# Theme: tokyo-night
+# By: Pascal Jaeger
+Palette: Tokyo Night
+Palette source: https://github.com/tokyo-night/tokyo-night-vscode-theme
+Palette license: MIT
+Palette copyright: Copyright (c) 2018-present Enkia
+License copy: LICENSES/tokyo-night-MIT.txt
+Modifications by gracetop: None.
+
+File: themes/solarized_dark.theme
+btop source: https://github.com/aristocratos/btop/blob/81e59d7b183c2fafc0b692b6c65b075279986a31/themes/solarized_dark.theme
+First-add commit / author / date: 3a783ae aristocratos Sun Jun 20 22:07:04 2021 +0200
+Original header credits:
+#Bashtop solarized theme
+#by aristocratos
+Palette: Solarized
+Palette source: https://github.com/altercation/solarized
+Palette license: MIT
+Palette copyright: Copyright (c) 2011 Ethan Schoonover
+License copy: LICENSES/solarized-MIT.txt
+Modifications by gracetop: None.
+
+File: themes/everforest-dark-medium.theme
+btop source: https://github.com/aristocratos/btop/blob/81e59d7b183c2fafc0b692b6c65b075279986a31/themes/everforest-dark-medium.theme
+First-add commit / author / date: bc0eb42 Mathieu Sviridov Fri Feb 2 12:49:30 2024 +1100
+Original header credits:
+(No author or credit header in the upstream file.)
+Palette: Everforest
+Palette source: https://github.com/sainnhe/everforest
+Palette license: MIT
+Palette copyright: Copyright (c) 2019 sainnhe
+License copy: LICENSES/everforest-MIT.txt
+Modifications by gracetop: None.
+
+File: themes/onedark.theme
+btop source: https://github.com/aristocratos/btop/blob/81e59d7b183c2fafc0b692b6c65b075279986a31/themes/onedark.theme
+First-add commit / author / date: b015aa6 vtmx Tue Dec 7 18:35:32 2021 -0300
+Original header credits:
+# Theme: OneDark
+# By: Vitor Melo
+Palette: Atom One Dark
+Palette source: https://github.com/atom/one-dark-syntax
+Palette license: MIT
+Palette copyright: Copyright (c) 2016 GitHub Inc.
+License copy: LICENSES/one-dark-MIT.txt
+Modifications by gracetop: None.
+
+File: themes/flexoki-dark.theme
+btop source: https://github.com/aristocratos/btop/blob/81e59d7b183c2fafc0b692b6c65b075279986a31/themes/flexoki-dark.theme
+First-add commit / author / date: 31a3533 nsyout Fri Jan 30 22:21:59 2026 -0600
+Original header credits:
+# Flexoki Dark theme (https://stephango.com/flexoki)
+# by Steph Ango
+Palette: Flexoki
+Palette source: https://github.com/kepano/flexoki
+Palette license: MIT
+Palette copyright: Copyright (c) 2023 Steph Ango
+License copy: LICENSES/flexoki-MIT.txt
+Modifications by gracetop: None.
+
+File: themes/kanagawa-wave.theme
+btop source: https://github.com/aristocratos/btop/blob/81e59d7b183c2fafc0b692b6c65b075279986a31/themes/kanagawa-wave.theme
+First-add commit / author / date: d30477b J.S. Yan Sun Feb 9 15:00:14 2025 +0800
+Original header credits:
+# Bashtop Kanagawa-wave (https://github.com/rebelot/kanagawa.nvim) theme
+# By: philikarus
+Palette: Kanagawa Wave
+Palette source: https://github.com/rebelot/kanagawa.nvim
+Palette license: MIT
+Palette copyright: Copyright (c) 2021 Tommaso Laurenzi
+License copy: LICENSES/kanagawa-MIT.txt
+Modifications by gracetop: None.
+
+File: themes/night-owl.theme
+btop source: https://github.com/aristocratos/btop/blob/81e59d7b183c2fafc0b692b6c65b075279986a31/themes/night-owl.theme
+First-add commit / author / date: 73119d3 zack kourouma Mon Sep 27 12:27:17 2021 -0700
+Original header credits:
+#Bashtop theme with night-owl colors
+#by zkourouma
+Palette: Night Owl
+Palette source: https://github.com/sdras/night-owl-vscode-theme
+Palette license: MIT
+Palette copyright: Copyright (c) 2018 Sarah Drasner
+License copy: LICENSES/night-owl-MIT.txt
+Modifications by gracetop: None.

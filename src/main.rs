@@ -18,14 +18,17 @@ use std::time::{Duration, Instant};
 use clap::{CommandFactory, Parser};
 use ratatui::crossterm::event::{self, Event};
 
-use config::Config;
+use config::{ColorChoice, Config};
 use sampler::Sampler;
 use source::fixture::{FixtureHost, FixtureMeta, load_meta, step_dir, write_meta};
 use source::nvml::{FixtureGpu, NvmlGpu};
 use source::real::RealHost;
 use source::record::{RecordingGpu, RecordingHost};
 use source::{GpuSource, Host};
-use ui::{Action, App, theme::Theme};
+use ui::{
+    Action, App,
+    theme::{Theme, ThemeOpts},
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -54,6 +57,18 @@ struct Cli {
     /// Replay a recorded fixture instead of reading the host
     #[arg(long, value_name = "DIR", conflicts_with = "man")]
     replay: Option<PathBuf>,
+    /// Select a bundled btop theme
+    #[arg(long, value_name = "NAME")]
+    theme: Option<String>,
+    /// List bundled themes, then exit
+    #[arg(long)]
+    list_themes: bool,
+    /// Terminal color depth: auto, truecolor, 256 or 16
+    #[arg(long, value_name = "auto|truecolor|256|16")]
+    color: Option<ColorChoice>,
+    /// Use square boxes, 16-color tty palette and tty graphs
+    #[arg(long)]
+    tty: bool,
     /// Disable terminal colors (also honors NO_COLOR)
     #[arg(long)]
     no_color: bool,
@@ -67,6 +82,12 @@ impl Cli {
         if let Some(interval) = self.interval {
             cfg.interval_ms = interval;
         }
+        if let Some(theme) = &self.theme {
+            cfg.theme.clone_from(theme);
+        }
+        if let Some(color) = self.color {
+            cfg.color = color;
+        }
         // One-shot modes take few ticks; re-probe engines on every one so each recorded step has its bodies.
         if self.json || self.record.is_some() {
             cfg.engine_period_ms = cfg.engine_period_ms.min(cfg.interval_ms);
@@ -77,6 +98,12 @@ impl Cli {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if cli.list_themes {
+        for name in Theme::names() {
+            println!("{name}");
+        }
+        return ExitCode::SUCCESS;
+    }
     if cli.man {
         return match clap_mangen::Man::new(Cli::command()).render(&mut io::stdout().lock()) {
             Ok(()) => ExitCode::SUCCESS,
@@ -97,7 +124,14 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("gracetop: {err}");
-            ExitCode::FAILURE
+            if err
+                .downcast_ref::<io::Error>()
+                .is_some_and(|err| err.kind() == io::ErrorKind::InvalidInput)
+            {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }
@@ -106,6 +140,20 @@ fn run(cli: &Cli, cfg: Config) -> Result<(), Box<dyn Error>> {
     if let Some(dir) = &cli.record {
         return record(dir, cli.steps, !cli.no_redact, cfg);
     }
+    let theme = if cli.json {
+        None
+    } else {
+        Some(
+            Theme::load(&ThemeOpts {
+                name: cfg.theme.clone(),
+                color: cfg.color,
+                graph_symbol: cfg.graph_symbol,
+                force_tty: cli.tty,
+                no_color: cli.no_color,
+            })
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?,
+        )
+    };
     let mut replay = cli.replay.as_deref().map(Replay::open).transpose()?;
     let (host, gpu): (Box<dyn Host>, Box<dyn GpuSource>) = match replay.as_mut() {
         Some(replay) => replay.next_sources()?,
@@ -127,7 +175,12 @@ fn run(cli: &Cli, cfg: Config) -> Result<(), Box<dyn Error>> {
     }
     // init() installs the terminal-restoring panic hook before enabling raw mode.
     let mut terminal = ratatui::init();
-    let result = tui(&mut terminal, &mut sampler, replay.as_mut(), cli.no_color);
+    let result = tui(
+        &mut terminal,
+        &mut sampler,
+        replay.as_mut(),
+        theme.expect("TUI startup loads a theme"),
+    );
     ratatui::restore();
     result
 }
@@ -244,9 +297,9 @@ fn tui(
     terminal: &mut ratatui::DefaultTerminal,
     sampler: &mut Sampler,
     mut replay: Option<&mut Replay>,
-    no_color: bool,
+    theme: Theme,
 ) -> Result<(), Box<dyn Error>> {
-    let mut app = App::new(Theme::detect(no_color));
+    let mut app = App::new(theme);
     let mut tick_started = Instant::now();
     let mut snapshot = sampler.tick();
     loop {
@@ -295,6 +348,43 @@ mod tests {
         assert!(Cli::try_parse_from(["gracetop", "--json", "--replay", "in"]).is_ok());
         let cli = Cli::try_parse_from(["gracetop", "--record", "out"]).unwrap();
         assert_eq!(cli.steps, 2);
+    }
+
+    #[test]
+    fn theme_and_color_flags_override_config_and_reject_invalid_color_depths() {
+        let cli = Cli::try_parse_from([
+            "gracetop",
+            "--theme",
+            "nord",
+            "--color",
+            "256",
+            "--tty",
+            "--no-color",
+        ])
+        .unwrap();
+        let cfg = cli.configure(Config {
+            theme: "dracula".into(),
+            color: ColorChoice::Truecolor,
+            ..Config::default()
+        });
+        assert_eq!(cfg.theme, "nord");
+        assert_eq!(cfg.color, ColorChoice::Indexed256);
+        assert!(cli.tty);
+        assert!(cli.no_color);
+        for color in ["auto", "truecolor", "256", "16"] {
+            assert!(Cli::try_parse_from(["gracetop", "--color", color]).is_ok());
+        }
+        assert!(Cli::try_parse_from(["gracetop", "--color", "8"]).is_err());
+        assert!(
+            Cli::try_parse_from(["gracetop", "--list-themes"])
+                .unwrap()
+                .list_themes
+        );
+        let unchanged = Cli::try_parse_from(["gracetop"])
+            .unwrap()
+            .configure(cfg.clone());
+        assert_eq!(unchanged.theme, cfg.theme);
+        assert_eq!(unchanged.color, cfg.color);
     }
 
     #[test]

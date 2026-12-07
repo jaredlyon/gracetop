@@ -1,3 +1,4 @@
+pub mod draw;
 pub mod format;
 pub mod panels;
 pub mod theme;
@@ -9,7 +10,7 @@ use ratatui::widgets::Paragraph;
 
 use crate::model::{History, Snapshot};
 use format::ProcView;
-use theme::Theme;
+use theme::{BoxKind, Theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -120,7 +121,7 @@ impl App {
                 f.render_widget(
                     Paragraph::new(message)
                         .alignment(Alignment::Center)
-                        .style(self.theme.text()),
+                        .style(self.theme.main()),
                     line,
                 );
             }
@@ -128,10 +129,8 @@ impl App {
         }
 
         let stacked = area.width < 100;
-        let gpu_height =
-            panels::gpu_height(&s.gpu).saturating_add(u16::from(!s.thermal.power_rails.is_empty()));
-        let mut compact = area.height < 40;
-        let mut alert_height = s.alerts.len().min(3) as u16;
+        let gpu_height = panels::gpu_height(&s.gpu);
+        let mut compact = false;
         let mut strip_height = panels::STRIP_HEIGHT;
         let mut engine_height = panels::engines_height(&s.engines).min(5);
         let process_height = 6; // Borders, header, and at least three data rows.
@@ -143,54 +142,47 @@ impl App {
                 gpu_height.max(cpu_height)
             }
         };
-        let needed = |alerts: u16, strip: u16, engines: u16, compact| {
-            1u16.saturating_add(alerts)
-                .saturating_add(panels::MEMORY_HEIGHT)
+        let needed = |strip: u16, engines: u16, compact| {
+            1u16.saturating_add(panels::memory_height(compact))
                 .saturating_add(row_height(compact))
                 .saturating_add(strip)
                 .saturating_add(engines)
                 .saturating_add(process_height)
         };
-        if needed(alert_height, strip_height, engine_height, compact) > area.height {
+        if needed(strip_height, engine_height, compact) > area.height {
             engine_height = 0;
         }
-        if needed(alert_height, strip_height, engine_height, compact) > area.height {
+        if needed(strip_height, engine_height, compact) > area.height {
             strip_height = 0;
         }
-        if needed(alert_height, strip_height, engine_height, compact) > area.height {
+        if needed(strip_height, engine_height, compact) > area.height {
             compact = true;
         }
-        if needed(alert_height, strip_height, engine_height, compact) > area.height {
-            alert_height = alert_height.min(1);
-        }
-        let row_budget = area.height.saturating_sub(
-            1 + alert_height
-                + panels::MEMORY_HEIGHT
-                + strip_height
-                + engine_height
-                + process_height,
-        );
+        let memory_height =
+            panels::memory_height(compact).min(area.height.saturating_sub(1 + process_height));
+        let row_budget = area
+            .height
+            .saturating_sub(1 + memory_height + strip_height + engine_height + process_height);
         // The smallest supported terminals cannot hold even both compact panels.
         let row_height = row_height(compact).min(row_budget);
         let mut remaining = area;
         panels::header(f, take_rows(&mut remaining, 1), s, interval_ms, &self.theme);
-        if alert_height > 0 {
-            panels::alerts(
-                f,
-                take_rows(&mut remaining, alert_height),
-                &s.alerts,
-                &self.theme,
-            );
-        }
         panels::memory(
             f,
-            take_rows(&mut remaining, panels::MEMORY_HEIGHT),
+            take_rows(&mut remaining, memory_height),
             &s.memory,
             h,
+            &panels::alerts_for(&s.alerts, BoxKind::Mem),
             &self.theme,
         );
         let row = take_rows(&mut remaining, row_height);
         let (gpu_area, cpu_area) = if stacked {
+            let compact_cpu_height = panels::cpu_height(&s.cpu, true);
+            let gpu_height = if row.height >= compact_cpu_height.saturating_add(4) {
+                gpu_height.min(row.height - compact_cpu_height)
+            } else {
+                gpu_height
+            };
             let mut rest = row;
             (take_rows(&mut rest, gpu_height), rest)
         } else {
@@ -205,7 +197,15 @@ impl App {
                 ),
             )
         };
-        panels::gpu(f, gpu_area, &s.gpu, &s.thermal.power_rails, h, &self.theme);
+        panels::gpu(
+            f,
+            gpu_area,
+            &s.gpu,
+            &s.thermal.power_rails,
+            h,
+            &panels::alerts_for(&s.alerts, BoxKind::Gpu),
+            &self.theme,
+        );
         panels::cpu(f, cpu_area, &s.cpu, h, &self.theme);
         if strip_height > 0 {
             panels::strip(
@@ -215,6 +215,7 @@ impl App {
                 &s.disk,
                 &s.thermal,
                 h,
+                &panels::alerts_for(&s.alerts, BoxKind::Thermal),
                 &self.theme,
             );
         }
@@ -223,10 +224,19 @@ impl App {
                 f,
                 take_rows(&mut remaining, engine_height),
                 &s.engines,
+                h,
                 &self.theme,
             );
         }
-        panels::processes(f, remaining, &s.processes, &self.view, &self.theme);
+        panels::processes(
+            f,
+            remaining,
+            &s.processes,
+            &self.view,
+            h,
+            &panels::alerts_for(&s.alerts, BoxKind::Proc),
+            &self.theme,
+        );
         match self.overlay {
             Some(Overlay::Help) => panels::help_overlay(f, area, &self.theme),
             Some(Overlay::Thermal) => {
@@ -441,7 +451,7 @@ mod tests {
             (KeyCode::Char('-'), KeyModifiers::NONE, Action::Faster),
             (KeyCode::Char('x'), KeyModifiers::NONE, Action::None),
         ] {
-            let mut app = App::new(Theme { color: false });
+            let mut app = App::new(Theme::off());
             let event = KeyEvent::new(code, modifiers);
             assert_eq!(app.on_key(event), expected);
             assert_eq!(
@@ -456,7 +466,7 @@ mod tests {
 
     #[test]
     fn sort_filter_and_overlay_keys() {
-        let mut app = App::new(Theme { color: false });
+        let mut app = App::new(Theme::off());
         for expected in [
             SortKey::Gpu,
             SortKey::Cpu,
@@ -503,29 +513,32 @@ mod tests {
     #[test]
     fn dashboard_sizes_preserve_header_memory_and_processes() {
         let snapshot = snapshot();
-        let history = History::new(300);
+        let history = History::new(HISTORY_CAP);
         for (width, height) in [(40, 12), (80, 24), (120, 40), (200, 60)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            let mut app = App::new(Theme { color: false });
+            let mut app = App::new(Theme::off());
             terminal
                 .draw(|f| app.draw(f, &snapshot, &history, 1000))
                 .unwrap();
             let lines = rendered_lines(&terminal);
             assert!(lines[0].contains("gracetop"), "{width}×{height}");
-            assert!(lines.iter().any(|line| line.contains("MEMORY")));
+            assert!(
+                lines[1].contains("┐mem┌"),
+                "memory follows the header directly"
+            );
             let process_row = lines
                 .iter()
-                .position(|line| line.contains("PROCESSES"))
+                .position(|line| line.contains("┐proc┌"))
                 .expect("process panel remains visible");
-            assert!(usize::from(height) - process_row >= 3);
+            assert!(usize::from(height) - process_row >= 6);
             if (width, height) == (80, 24) {
                 let gpu_row = lines
                     .iter()
-                    .position(|line| line.contains("GPU0"))
+                    .position(|line| line.contains("┐gpu┌"))
                     .expect("GPU details");
                 let cpu_row = lines
                     .iter()
-                    .position(|line| line.contains("CPU"))
+                    .position(|line| line.contains("┐cpu┌"))
                     .expect("CPU panel");
                 assert!(gpu_row < cpu_row, "narrow terminals stack GPU above CPU");
                 assert!(!lines.iter().any(|line| line.contains("vllm:8000")));
@@ -534,7 +547,52 @@ mod tests {
     }
 
     #[test]
-    fn small_dashboard_preserves_three_process_data_rows() {
+    fn dashboard_drops_engines_then_strip_before_compacting() {
+        let snapshot = snapshot();
+        let engines = panels::engines_height(&snapshot.engines).min(5);
+        let full = 1
+            + panels::memory_height(false)
+            + panels::gpu_height(&snapshot.gpu).max(panels::cpu_height(&snapshot.cpu, false))
+            + panels::STRIP_HEIGHT
+            + engines
+            + 6;
+        for (height, has_engines, has_strip, compact) in [
+            (full, true, true, false),
+            (full - engines, false, true, false),
+            (full - engines - panels::STRIP_HEIGHT, false, false, false),
+            (
+                full - engines - panels::STRIP_HEIGHT - 1,
+                false,
+                false,
+                true,
+            ),
+        ] {
+            let mut terminal = Terminal::new(TestBackend::new(120, height)).unwrap();
+            let mut app = App::new(Theme::off());
+            terminal
+                .draw(|f| app.draw(f, &snapshot, &History::default(), 1000))
+                .unwrap();
+            let lines = rendered_lines(&terminal);
+            assert_eq!(
+                lines.iter().any(|line| line.contains("┐engines┌")),
+                has_engines,
+                "engines at height {height}"
+            );
+            assert_eq!(
+                lines.iter().any(|line| line.contains("┐net┌")),
+                has_strip,
+                "strip at height {height}"
+            );
+            let gpu = lines
+                .iter()
+                .position(|line| line.contains("┐gpu┌"))
+                .unwrap();
+            assert_eq!(gpu - 1, usize::from(panels::memory_height(compact)));
+        }
+    }
+
+    #[test]
+    fn small_stacked_dashboard_preserves_cpu_clusters_and_three_process_rows() {
         let mut snapshot = snapshot();
         let process = snapshot.processes[0].clone();
         snapshot.processes = (10001..10021)
@@ -557,16 +615,23 @@ mod tests {
             })
             .collect();
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        let mut app = App::new(Theme { color: false });
+        let mut app = App::new(Theme::off());
         terminal
             .draw(|f| app.draw(f, &snapshot, &History::default(), 1000))
             .unwrap();
         let lines = rendered_lines(&terminal);
         let process_row = lines
             .iter()
-            .position(|line| line.contains("PROCESSES"))
+            .position(|line| line.contains("┐proc┌"))
             .unwrap();
         assert!(lines.len() - process_row >= 6);
+        let cpu_row = lines
+            .iter()
+            .position(|line| line.contains("┐cpu┌"))
+            .expect("CPU panel remains visible");
+        let cpu_rows = &lines[cpu_row..process_row];
+        assert!(cpu_rows.iter().any(|line| line.contains("X925")));
+        assert!(cpu_rows.iter().any(|line| line.contains("A725")));
         for pid in [10001, 10002, 10003] {
             assert!(
                 lines[process_row + 2..]
@@ -588,14 +653,14 @@ mod tests {
             })
             .collect();
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        let mut app = App::new(Theme { color: false });
+        let mut app = App::new(Theme::off());
         terminal
             .draw(|f| app.draw(f, &snapshot, &History::default(), 1000))
             .unwrap();
         let lines = rendered_lines(&terminal);
         assert!(lines.iter().any(|line| line.contains("GPU0")));
         assert!(lines.iter().any(|line| line.contains("alloc ")));
-        assert!(lines.iter().any(|line| line.contains("CPU")));
+        assert!(lines.iter().any(|line| line.contains("┐cpu┌")));
     }
 
     #[test]
@@ -603,7 +668,7 @@ mod tests {
         let snapshot = snapshot();
         for (width, height) in [(60, 11), (39, 20)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            let mut app = App::new(Theme { color: false });
+            let mut app = App::new(Theme::off());
             terminal
                 .draw(|f| app.draw(f, &snapshot, &History::default(), 1000))
                 .unwrap();

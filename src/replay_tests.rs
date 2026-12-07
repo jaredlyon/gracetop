@@ -377,7 +377,12 @@ fn recorded_head_renders_memory_and_engine_at_dashboard_sizes() {
     let (snapshot, history) = replay(Path::new(WAFFLE));
     for (width, height) in [(80, 24), (120, 40), (200, 55)] {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
-        let mut app = App::new(Theme { color: false });
+        let theme = if width == 200 {
+            Theme::default_truecolor()
+        } else {
+            Theme::off()
+        };
+        let mut app = App::new(theme);
         terminal
             .draw(|frame| app.draw(frame, &snapshot, &history, snapshot.interval_ms))
             .expect("draw recorded dashboard");
@@ -389,18 +394,18 @@ fn recorded_head_renders_memory_and_engine_at_dashboard_sizes() {
             .collect();
         let text = rows.concat();
         assert!(text.contains("gracetop"), "{width}x{height}");
-        assert!(text.contains("MEMORY"), "{width}x{height}");
+        assert!(text.contains("┐mem┌"), "{width}x{height}");
         if width >= 120 {
             assert!(text.contains("vllm"), "{width}x{height}");
         }
         let memory = rows
             .iter()
-            .position(|row| row.contains("MEMORY"))
+            .position(|row| row.contains("┐mem┌"))
             .expect("memory panel title");
         let legend: String = rows
             .iter()
-            .skip(memory + 2)
-            .take(usize::from(panels::MEMORY_HEIGHT - 3))
+            .skip(memory + 1)
+            .take(usize::from(panels::memory_height(false) - 2))
             .map(String::as_str)
             .collect();
         assert!(
