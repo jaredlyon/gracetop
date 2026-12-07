@@ -1,4 +1,5 @@
 use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::collect::{
@@ -7,7 +8,7 @@ use crate::collect::{
     thermal::ThermalCollector,
 };
 use crate::config::Config;
-use crate::model::{History, SCHEMA_VERSION, Snapshot};
+use crate::model::{HISTORY_CAP, History, PROC_HISTORY_CAP, SCHEMA_VERSION, Snapshot};
 use crate::source::{GpuSource, Host};
 
 pub struct Sampler {
@@ -44,7 +45,7 @@ impl Sampler {
             procs: ProcCollector::new(),
             engines: EngineCollector::new(),
             platform: PlatformCollector::new(),
-            history: History::new(300),
+            history: History::new(HISTORY_CAP),
             last_tick: None,
             fixed_dt: None,
             last_unix_ms: None,
@@ -131,14 +132,25 @@ impl Sampler {
 }
 
 fn push_history(h: &mut History, s: &Snapshot) {
-    if s.memory.total_bytes > 0
-        && let Some(available) = s.memory.available_bytes.get()
-    {
-        History::push(
-            &mut h.mem_used_frac,
-            h.cap,
-            (s.memory.total_bytes as f64 - available as f64) / s.memory.total_bytes as f64,
-        );
+    if s.memory.total_bytes > 0 {
+        let total = s.memory.total_bytes as f64;
+        if let Some(available) = s.memory.available_bytes.get() {
+            History::push(
+                &mut h.mem_used_frac,
+                h.cap,
+                (total - available as f64) / total,
+            );
+        }
+        if let Some(gpu) = s.memory.ledger.gpu_bytes.get() {
+            History::push(&mut h.mem_gpu_frac, h.cap, gpu as f64 / total);
+        }
+        for (series, bytes) in [
+            (&mut h.mem_apps_frac, s.memory.ledger.apps_bytes),
+            (&mut h.mem_cache_frac, s.memory.ledger.cache_bytes),
+            (&mut h.mem_free_frac, s.memory.ledger.free_bytes),
+        ] {
+            History::push(series, h.cap, bytes as f64 / total);
+        }
     }
     if let Some(util) = s
         .gpu
@@ -152,17 +164,32 @@ fn push_history(h: &mut History, s: &Snapshot) {
     if let Some(busy) = s.cpu.total_pct.get() {
         History::push(&mut h.cpu_busy, h.cap, busy / 100.0);
     }
-    let fabric = s.net.links.iter().flat_map(|link| {
-        [
+    h.core_busy
+        .retain(|id, _| s.cpu.cores.iter().any(|core| core.id == *id));
+    for core in &s.cpu.cores {
+        if let Some(busy) = core.busy_pct.get() {
+            History::push(h.core_busy.entry(core.id).or_default(), h.cap, busy / 100.0);
+        }
+    }
+    let up_links = || s.net.links.iter().filter(|link| link.up);
+    push_rate(
+        &mut h.fabric_rx_bytes_per_s,
+        h.cap,
+        up_links().map(|link| {
             link.rdma_rx_bytes_per_s
                 .get()
-                .or_else(|| link.rx_bytes_per_s.get()),
+                .or_else(|| link.rx_bytes_per_s.get())
+        }),
+    );
+    push_rate(
+        &mut h.fabric_tx_bytes_per_s,
+        h.cap,
+        up_links().map(|link| {
             link.rdma_tx_bytes_per_s
                 .get()
-                .or_else(|| link.tx_bytes_per_s.get()),
-        ]
-    });
-    push_rate(&mut h.fabric_bytes_per_s, h.cap, fabric);
+                .or_else(|| link.tx_bytes_per_s.get())
+        }),
+    );
     let net = s
         .net
         .other
@@ -176,6 +203,27 @@ fn push_history(h: &mut History, s: &Snapshot) {
         ]
     });
     push_rate(&mut h.disk_bytes_per_s, h.cap, disk);
+    let identities: HashSet<_> = s.processes.iter().map(|p| (p.pid, p.start_ticks)).collect();
+    h.proc_cpu
+        .retain(|identity, _| identities.contains(identity));
+    for process in &s.processes {
+        if let Some(cpu) = process.cpu_pct.get() {
+            History::push(
+                h.proc_cpu
+                    .entry((process.pid, process.start_ticks))
+                    .or_default(),
+                PROC_HISTORY_CAP,
+                cpu / 100.0,
+            );
+        }
+    }
+    h.engine_gen_tps
+        .retain(|port, _| s.engines.iter().any(|engine| engine.port == *port));
+    for engine in &s.engines {
+        if let Some(tps) = engine.gen_tokens_per_s.get() {
+            History::push(h.engine_gen_tps.entry(engine.port).or_default(), h.cap, tps);
+        }
+    }
 }
 
 fn push_rate(
@@ -195,7 +243,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::model::{Level, Val};
+    use crate::model::{Engine, Level, NetLink, Process, Val};
     use crate::source::{FsStat, GpuDeviceRaw, GpuRaw, THROTTLE_SW_POWER_CAP};
 
     struct SampleHost {
@@ -309,6 +357,7 @@ mod tests {
             Config::default(),
         );
         let first = sampler.tick();
+        assert_eq!(sampler.history().cap, HISTORY_CAP);
         assert_eq!(
             first.memory.pressure.swap_in_bytes_per_s,
             Val::na("warming up")
@@ -323,7 +372,8 @@ mod tests {
         assert_eq!(sampler.history().mem_used_frac.back(), Some(&0.75));
         assert_eq!(sampler.history().gpu_util.back(), Some(&0.96));
         assert_eq!(sampler.history().cpu_busy.back(), Some(&0.5));
-        assert!(sampler.history().fabric_bytes_per_s.is_empty());
+        assert!(sampler.history().fabric_rx_bytes_per_s.is_empty());
+        assert!(sampler.history().fabric_tx_bytes_per_s.is_empty());
     }
 
     #[test]
@@ -343,6 +393,175 @@ mod tests {
                 ("thermal", Level::Warn)
             ]
         );
+    }
+
+    fn history_snapshot() -> Snapshot {
+        let mut s = Sampler::new(host(0, 100, 0), Box::new(SampleGpu), Config::default()).tick();
+        s.memory.total_bytes = 100;
+        s.memory.available_bytes = Val::Ok(40);
+        s.memory.ledger.gpu_bytes = Val::Ok(25);
+        s.memory.ledger.apps_bytes = 20;
+        s.memory.ledger.cache_bytes = 15;
+        s.memory.ledger.free_bytes = 10;
+        s.cpu.cores[0].busy_pct = Val::Ok(75.0);
+        s.processes = vec![Process {
+            pid: 123,
+            start_ticks: 7,
+            user: "user".into(),
+            name: "vllm".into(),
+            cmd: "vllm serve model".into(),
+            cpu_pct: Val::Ok(150.0),
+            rss_bytes: 0,
+            anon_bytes: 0,
+            gpu_bytes: None,
+            footprint_bytes: 0,
+            peak_rss_bytes: 0,
+            peak_gpu_bytes: None,
+            container: None,
+            engine: None,
+            hints: vec![],
+        }];
+        s.engines = vec![Engine {
+            kind: "vllm".into(),
+            port: 8000,
+            model: None,
+            running: Val::Ok(1),
+            waiting: Val::Ok(0),
+            kv_cache_pct: Val::Ok(50.0),
+            prompt_tokens_per_s: Val::Ok(100.0),
+            gen_tokens_per_s: Val::Ok(30.0),
+            loaded_models: vec![],
+            pid: Some(123),
+            container: None,
+        }];
+        s
+    }
+
+    #[test]
+    fn history_tracks_ledger_cores_processes_and_engines_with_bounded_samples() {
+        let mut s = history_snapshot();
+        let mut h = History::new(2);
+        for tick in 0..PROC_HISTORY_CAP + 2 {
+            s.processes[0].cpu_pct = Val::Ok(tick as f64 * 100.0);
+            push_history(&mut h, &s);
+        }
+        for (series, expected) in [
+            (&h.mem_used_frac, 0.6),
+            (&h.mem_gpu_frac, 0.25),
+            (&h.mem_apps_frac, 0.2),
+            (&h.mem_cache_frac, 0.15),
+            (&h.mem_free_frac, 0.1),
+            (&h.core_busy[&0], 0.75),
+            (&h.engine_gen_tps[&8000], 30.0),
+        ] {
+            assert_eq!(series.iter().copied().collect::<Vec<_>>(), [expected; 2]);
+        }
+        assert_eq!(
+            h.proc_cpu[&(123, 7)].iter().copied().collect::<Vec<_>>(),
+            (2..PROC_HISTORY_CAP + 2)
+                .map(|v| v as f64)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn history_skips_unknown_values_and_prunes_departed_identities() {
+        let mut s = history_snapshot();
+        let mut h = History::new(2);
+        push_history(&mut h, &s);
+        s.memory.ledger.gpu_bytes = Val::na("missing NVML");
+        s.cpu.cores[0].busy_pct = Val::na("unknown");
+        s.processes[0].cpu_pct = Val::na("unknown");
+        s.engines[0].gen_tokens_per_s = Val::na("unknown");
+        push_history(&mut h, &s);
+        assert_eq!(h.mem_gpu_frac.iter().copied().collect::<Vec<_>>(), [0.25]);
+        assert_eq!(h.mem_apps_frac.len(), 2);
+        assert_eq!(h.core_busy[&0].iter().copied().collect::<Vec<_>>(), [0.75]);
+        assert_eq!(
+            h.proc_cpu[&(123, 7)].iter().copied().collect::<Vec<_>>(),
+            [1.5]
+        );
+        assert_eq!(
+            h.engine_gen_tps[&8000].iter().copied().collect::<Vec<_>>(),
+            [30.0]
+        );
+
+        let mut no_total = History::new(2);
+        s.memory.total_bytes = 0;
+        s.memory.ledger.gpu_bytes = Val::Ok(25);
+        push_history(&mut no_total, &s);
+        assert!(no_total.mem_used_frac.is_empty());
+        assert!(no_total.mem_gpu_frac.is_empty());
+        assert!(no_total.mem_apps_frac.is_empty());
+        assert!(no_total.mem_cache_frac.is_empty());
+        assert!(no_total.mem_free_frac.is_empty());
+
+        s.cpu.cores[0].id = 9;
+        s.cpu.cores[0].busy_pct = Val::Ok(50.0);
+        s.processes[0].start_ticks = 8; // A reused PID must not inherit its old graph.
+        s.processes[0].cpu_pct = Val::Ok(25.0);
+        s.engines[0].port = 9000;
+        s.engines[0].gen_tokens_per_s = Val::Ok(12.0);
+        push_history(&mut h, &s);
+        assert_eq!(h.core_busy.keys().copied().collect::<Vec<_>>(), [9]);
+        assert_eq!(h.proc_cpu.keys().copied().collect::<Vec<_>>(), [(123, 8)]);
+        assert_eq!(h.engine_gen_tps.keys().copied().collect::<Vec<_>>(), [9000]);
+        s.cpu.cores.clear();
+        s.processes.clear();
+        s.engines.clear();
+        push_history(&mut h, &s);
+        assert!(h.core_busy.is_empty());
+        assert!(h.proc_cpu.is_empty());
+        assert!(h.engine_gen_tps.is_empty());
+    }
+
+    #[test]
+    fn fabric_history_uses_up_links_and_falls_back_per_direction() {
+        let mut s = history_snapshot();
+        let link = NetLink {
+            iface: "cx7-0".into(),
+            rdma_dev: None,
+            up: true,
+            speed_mbps: Val::Ok(200_000),
+            rx_bytes_per_s: Val::Ok(1.0),
+            tx_bytes_per_s: Val::Ok(3.0),
+            rdma_rx_bytes_per_s: Val::Ok(10.0),
+            rdma_tx_bytes_per_s: Val::na("unavailable"),
+            errors: 0,
+        };
+        s.net.links = vec![
+            link.clone(),
+            NetLink {
+                iface: "cx7-1".into(),
+                rx_bytes_per_s: Val::Ok(2.0),
+                rdma_rx_bytes_per_s: Val::na("unavailable"),
+                rdma_tx_bytes_per_s: Val::Ok(20.0),
+                ..link.clone()
+            },
+            NetLink { up: false, ..link },
+        ];
+        let mut h = History::new(2);
+        push_history(&mut h, &s);
+        assert_eq!(h.fabric_rx_bytes_per_s.back(), Some(&12.0));
+        assert_eq!(h.fabric_tx_bytes_per_s.back(), Some(&23.0));
+        for link in &mut s.net.links {
+            link.up = false;
+        }
+        push_history(&mut h, &s);
+        assert_eq!(h.fabric_rx_bytes_per_s.len(), 1);
+        assert_eq!(h.fabric_tx_bytes_per_s.len(), 1);
+        let link = &mut s.net.links[0];
+        link.up = true;
+        link.rx_bytes_per_s = Val::na("unknown");
+        link.tx_bytes_per_s = Val::na("unknown");
+        link.rdma_rx_bytes_per_s = Val::na("unknown");
+        push_history(&mut h, &s);
+        assert_eq!(h.fabric_rx_bytes_per_s.len(), 1);
+        assert_eq!(h.fabric_tx_bytes_per_s.len(), 1);
+        s.net.links[0].rx_bytes_per_s = Val::Ok(0.0);
+        push_history(&mut h, &s);
+        assert_eq!(h.fabric_rx_bytes_per_s.back(), Some(&0.0));
+        assert_eq!(h.fabric_tx_bytes_per_s.len(), 1);
     }
 
     #[test]

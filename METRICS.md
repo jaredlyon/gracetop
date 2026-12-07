@@ -54,7 +54,8 @@ does not remove it from the snapshot.
 `alerts[]` contains `level` (`crit`, `warn`, `ok`), `source`, and `message`.
 These are derived observations, not additional sensor measurements. The sampler
 sorts critical alerts before warnings, preserving collection order within a
-level: memory, GPU, thermal, process. Screen space can hide alerts still in JSON.
+level: memory, GPU, thermal, process. Alerts appear as tabs on the affected panel's
+border, not a separate alert line; screen space can hide alerts still in JSON.
 `memory.level` and `thermal.level` are their respective derived panel levels.
 
 Configuration keys and defaults come from `src/config.rs`. Comparisons below
@@ -415,24 +416,30 @@ reused PID does not inherit another process's peak when start_ticks is readable.
 
 ## Session histories (not serialized)
 
-`History` is in-memory only, capped at `cap = 300` samples per series, newest at
-the back. No JSON paths exist for these fields. The memory and first-GPU
-sparklines are rendered; CPU/network/disk histories are retained by the sampler
-but not plotted by the current panels.
+`History` is in-memory only, capped at `cap = 1000` samples per series, newest at
+the back; per-process CPU histories keep 10 samples. Keyed histories are pruned
+when their core id, process identity (PID plus start ticks) or engine port leaves
+the snapshot. No JSON paths exist for these fields.
 
 | History field | Source / formula | Missing behavior and meaning |
 | --- | --- | --- |
 | `mem_used_frac` | `(memory.total_bytes − memory.available_bytes) / memory.total_bytes` | Skip if total zero or available unknown. This is non-available headroom fraction, not sum of occupied ledger segments. |
+| `mem_gpu_frac`, `mem_apps_frac`, `mem_cache_frac`, `mem_free_frac` | Corresponding ledger bytes / `memory.total_bytes` | Skip all when total is zero; skip GPU when GPU bytes are unknown. |
 | `gpu_util` | Device whose index is 0, `util_pct /100` | Skip if unknown/missing. First GPU only. |
 | `cpu_busy` | `cpu.total_pct /100` | Skip if unknown. |
-| `fabric_bytes_per_s` | Sum CX7 RX+TX, choosing RDMA per direction when available, otherwise netdev per direction | Omit unavailable contributions; no readable rate → skip sample, not zero. Does not add RDMA and netdev for same direction. |
+| `core_busy[id]` | Per-core `busy_pct /100` | Skip unknown values; prune absent core ids. |
+| `fabric_rx_bytes_per_s`, `fabric_tx_bytes_per_s` | Per-direction sum over up CX7 links, choosing RDMA when available, otherwise netdev | Omit unavailable contributions; no readable rate → skip sample, not zero. Does not add RDMA and netdev for the same direction. |
 | `net_bytes_per_s` | Sum known RX+TX over `net.other[]` | Same partial/skip behavior; tunnel double counting is possible. |
 | `disk_bytes_per_s` | Sum known reads+writes over selected block devices | Same partial/skip behavior. |
+| `proc_cpu[(pid, start_ticks)]` | Process `cpu_pct /100`, not clamped (may exceed 1) | Skip unknown values; retain at most 10 samples, prune absent identities. |
+| `engine_gen_tps[port]` | Engine `gen_tokens_per_s` | Skip unknown values; prune absent ports. |
 
-Rendered sparkline samples multiply fractions by 1000, floor to integers and
-floor negative values at zero, with a fixed plot maximum of 1000. Unknown samples
-are skipped rather than shown as zero, so adjacent points need not be equally
-spaced in time. Histories and process peaks are not persisted.
+History graphs use btop-style braille (two samples per cell), block or tty symbols.
+Fraction graphs clamp values to 0–1 for rendering; rate graphs scale to the visible
+window's maximum. Process CPU mini graphs clamp to 1 and lift fractions in
+0.001–0.05 to 0.05 so low activity remains visible. Unknown samples are skipped
+rather than shown as zero, so adjacent points need not be equally spaced in time.
+Histories and process peaks are not persisted.
 
 ## Snapshot field inventory
 
@@ -468,7 +475,7 @@ non-numeric metadata is included so the JSON contract can be checked as well.
 - `Container`: `id`, `name`.
 - `Engine`: `kind`, `port`, `model`, `running`, `waiting`, `kv_cache_pct`, `prompt_tokens_per_s`, `gen_tokens_per_s`, `loaded_models`, `pid`, `container`.
 - `LoadedModel`: `name`, `size_bytes`.
-- Non-snapshot `History`: `cap`, `mem_used_frac`, `gpu_util`, `cpu_busy`, `fabric_bytes_per_s`, `net_bytes_per_s`, `disk_bytes_per_s`.
+- Non-snapshot `History`: `cap`, `mem_used_frac`, `mem_gpu_frac`, `mem_apps_frac`, `mem_cache_frac`, `mem_free_frac`, `gpu_util`, `cpu_busy`, `core_busy`, `fabric_rx_bytes_per_s`, `fabric_tx_bytes_per_s`, `net_bytes_per_s`, `disk_bytes_per_s`, `proc_cpu`, `engine_gen_tps`.
 
 ## Notes for maintainers
 
@@ -494,13 +501,12 @@ recorded here rather than presenting intended behavior as shipped:
 - The design mentions SM/graphics clocks and an energy accumulator; only SM
   clocks are collected, and energy is exposed in JSON but not rendered.
 - The design describes cores pinned at 100%; code counts cores at >=95% busy.
-  Unknown core kinds render as `eff` because only X925 has `perf=true`.
 - The design allows ARP or LLDP for peer discovery; code uses ARP and `/etc/hosts`
   only. `NetLink.errors` comments mention RDMA errors; code sums only netdev
   rx_errors and tx_errors.
-- The design requests a peak GPU/RSS process column; the TUI renders PEAK GPU
-  only. Peak RSS remains available in JSON. CPU, fabric, other-network and disk
-  histories are collected but not plotted by the current panels.
+- Other-network throughput history is plotted when no CX7 links are present.
+  Aggregate CPU, memory-used and disk-rate histories remain collected but are
+  not plotted; memory-ledger, per-core, fabric and engine histories are plotted.
 - The thermal critical point is discovered, not hardcoded, and the same minimum
   is compared with every collected sensor, including hwmon temperatures.
 - SMART media_errors reads only the low 64 bits of the NVMe counter; the model

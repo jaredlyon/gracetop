@@ -1,21 +1,41 @@
 # gracetop
 
-A read-only terminal monitor for NVIDIA GB10 / DGX Spark unified memory.
+A read-only, btop-style monitor for DGX Spark / GB10.
 Linux arm64 and x86_64; Rust 1.99 or newer to build.
+
+Visual style and themes from btop (https://github.com/aristocratos/btop), Apache-2.0;
+gracetop is not affiliated with btop.
 
 GB10 shares one physical memory pool between CPU and GPU. A single “used” number
 cannot tell you who holds it. gracetop reconciles the pool into a ledger and keeps
 what it cannot account for visible, rather than calling the remainder “CPU” or “OS”.
 
 ```text
-MEMORY 121.7 GiB unified
-GPU 71.9 GiB | apps 15.0 GiB | shm 0.6 GiB | kernel 1.4 GiB
-cache 8.7 GiB | unaccounted 3.2 GiB | free 20.8 GiB
-available 28.4 GiB | large free blocks | lowest available this session
+gracetop · spark · NVIDIA DGX Spark · 1.0s
+╭─┐mem┌─────────────────────────────────────┐121.7G unified┌─╮
+│███████████████████████▓▓▓▓▓▞▒░░░░????········              │
+├─GPU:─71.9G─59%──apps:─15G─12%──cache:─8.7G─7%──free:─20.8G─┤
+│ ⣀⣀⣀⣤⣶⣿          ⣀⣀⣀⣀             ⣀⣀⣤⣤           ⣀⣀⣀⣀    │
+│▞shm 0.6G ▒kernel 1.4G ?unaccounted 3.2G · available 28.4G   │
+╰───────────────────────────────────────────────────────────╯
+╭─┐gpu┌──────────────────────╮╭─┐cpu┌───────────────────────╮
+│ ⣀⣀⣤⣶⣿⣿  util 96%  P0      ││CPU ■■■■■■···· 25%           │
+╰────────────────────────────╯╰─────────────────────────────╯
+╭─┐net┌─────────────╮╭─┐disk┌──────────╮╭─┐thermal┌─────────╮
+│▼ RDMA  ▲ RDMA     ││/ ■■■■■·····    ││TGPU 70°C          │
+╰───────────────────╯╰────────────────╯╰───────────────────╯
+╭─┐engines┌─────────────────────────────────────────────────╮
+│vllm:8000 model  KV ■■■■■····· 50%  run 1 wait 0  50 tok/s   │
+╰───────────────────────────────────────────────────────────╯
+╭─┐proc┌─┐sort:footprint┌────────────────────────────────────╮
+│PID   USER  NAME   CPU%  RSS   GPU    FOOTPRINT              │
+│123   user  vllm   100%  1G    71.9G  72.9G                  │
+╰───────────────────────────────────────────────────────────╯
 ```
 
-This is a real GB10 reading, rounded for display. The byte-level ledger reconciles
-to MemTotal; rounding and non-atomic source reads can make displayed totals differ.
+Illustrative screen; the memory amounts are a real GB10 reading, rounded for
+display. The byte-level ledger reconciles to MemTotal; rounding and non-atomic
+source reads can make displayed totals differ.
 A negative residual is shown as overlap, never hidden. MemAvailable is a separate
 headroom estimate, **not** another segment of the bar.
 
@@ -55,6 +75,10 @@ gracetop
 gracetop --interval 500
 gracetop --config ./config.toml
 gracetop --no-color
+gracetop --theme nord
+gracetop --list-themes
+gracetop --color 256
+gracetop --tty
 gracetop --json
 gracetop --record ./spark-fixture --steps 2
 gracetop --replay ./spark-fixture
@@ -82,7 +106,7 @@ for each number's source and limits.
 
 Intervals are clamped to 100–60000 ms in the TUI; invalid CLI/config intervals
 are rejected. Resize redraws immediately. `NO_COLOR` or `--no-color` disables
-colors; distinct ledger glyphs and labelled alerts still convey meaning.
+colors; distinct ledger glyphs and labelled alert tabs on panel borders still convey meaning.
 
 Configuration is optional: `$XDG_CONFIG_HOME/gracetop/config.toml`, otherwise
 `~/.config/gracetop/config.toml`. gracetop never creates or rewrites it.
@@ -95,9 +119,29 @@ mem_crit_psi_full_avg10 = 5.0
 mem_crit_available_bytes = 4294967296
 mem_warn_psi_some_avg10 = 10.0
 mem_warn_available_frac = 0.10
+theme = "Default"
+color = "auto"
+graph_symbol = "braille"
 ```
 
-CLI `--interval` overrides the configured interval.
+CLI `--interval`, `--theme` and `--color` override their configured values.
+
+### Themes and terminal rendering
+
+`theme = "Default"` selects btop's built-in Default palette. Use `--theme NAME`
+to override it or `--list-themes` to print available names without starting the
+monitor. Unknown theme names are startup errors in TUI mode.
+
+Bundled themes: `dracula`, `nord`, `gruvbox_dark`, `tokyo-night`, `solarized_dark`,
+`everforest-dark-medium`, `onedark`, `flexoki-dark`, `kanagawa-wave`, `night-owl`.
+Only bundled themes are loaded; installed btop themes are not read. See
+[THEMES-NOTICE](THEMES-NOTICE) and [LICENSES/](LICENSES/) for provenance and licenses.
+
+`color = "auto"` detects truecolor, 256 colors or 16 colors; `--color` (or the
+`color` config key) can force `truecolor`, `256` or `16`. `NO_COLOR` and
+`--no-color` take precedence. Graphs use `graph_symbol = "braille"` by default,
+with `"block"` and `"tty"` alternatives. A real Linux console or `--tty` uses
+square corners, btop's 16-color tty palette and tty graph symbols.
 
 ### Bug-report fixtures
 
@@ -115,8 +159,9 @@ secret detector. Use `--no-redact` only when you deliberately want private raw
 fixtures. `--steps` and `--no-redact` require `--record`.
 
 Replay cycles recorded steps, uses their recorded counter interval, and performs
-no live host, NVML or endpoint reads. Sparklines and process peaks are in memory
-only; neither normal TUI mode nor JSON mode writes a history file.
+no live host, NVML or endpoint reads. Graph histories keep up to 1000 samples
+per series (10 per process); histories and process peaks are in memory only.
+Neither normal TUI mode nor JSON mode writes a history file.
 
 ## What gracetop does not claim
 

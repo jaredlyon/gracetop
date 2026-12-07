@@ -1,9 +1,9 @@
 //! Read-only dashboard panels in btop's visual style. Layout and keyboard state live in `ui::App`.
 //! Binding contract between panel slices: change only through the design doc.
 
+use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::Frame;
 
 use crate::model::{Alert, Level, Val};
 
@@ -57,7 +57,14 @@ pub(super) fn draw_alert_tabs(f: &mut Frame, outer: Rect, alerts: &[&Alert], t: 
             format!("{} {}", Theme::level_tag(a.level), a.message),
             t.level(a.level),
         ));
-        match draw::tab(f.buffer_mut(), outer, false, TabPos::Right(right_used), content, t.level(a.level)) {
+        match draw::tab(
+            f.buffer_mut(),
+            outer,
+            false,
+            TabPos::Right(right_used),
+            content,
+            t.level(a.level),
+        ) {
             Some(drawn) => right_used += drawn.width + 1,
             None => break,
         }
@@ -143,7 +150,10 @@ mod tests {
         assert_eq!(alerts_for(&a, BoxKind::Gpu).len(), 1);
         assert_eq!(alerts_for(&a, BoxKind::Thermal).len(), 1);
         assert_eq!(alerts_for(&a, BoxKind::Proc).len(), 2);
-        assert_eq!(box_level(Level::Ok, &alerts_for(&a, BoxKind::Mem)), Level::Crit);
+        assert_eq!(
+            box_level(Level::Ok, &alerts_for(&a, BoxKind::Mem)),
+            Level::Crit
+        );
     }
 
     #[test]

@@ -1,0 +1,682 @@
+//! Process and inference-engine rows in btop's visual style.
+
+use std::cmp::Ordering;
+use std::collections::VecDeque;
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+
+use crate::model::{Alert, Engine, History, Level, Process, Val};
+
+use super::{amount, box_level, draw_alert_tabs, integer, rounded};
+use crate::ui::draw::{TabPos, autoscale, btop_box, meter, mini_graph, tab, visible_samples};
+use crate::ui::format::{ProcView, SortKey, bytes, val};
+use crate::ui::theme::{BoxKind, Grad, Seg, Theme};
+
+pub fn engines_height(e: &[Engine]) -> u16 {
+    if e.is_empty() {
+        0
+    } else {
+        e.len().saturating_add(2).min(usize::from(u16::MAX)) as u16
+    }
+}
+
+/// Append a whole piece, so narrow engine rows lose their rightmost details first.
+fn engine_piece(f: &mut Frame, row: Rect, x: &mut u16, text: String, style: Style) -> bool {
+    let line = Line::styled(text, style);
+    let width = line.width();
+    if width > usize::from(row.right().saturating_sub(*x)) {
+        return false;
+    }
+    let width = width as u16;
+    f.render_widget(Paragraph::new(line), Rect::new(*x, row.y, width, 1));
+    *x += width;
+    true
+}
+
+pub fn engines(f: &mut Frame, area: Rect, e: &[Engine], h: &History, t: &Theme) {
+    if e.is_empty() || area.width < 3 || area.height < 2 {
+        return;
+    }
+    let border = btop_box("engines", BoxKind::Engines, Level::Ok, t);
+    let inner = border.inner(area);
+    f.render_widget(border, area);
+    let empty = VecDeque::new();
+    for (i, engine) in e.iter().take(usize::from(inner.height)).enumerate() {
+        let row = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
+        if engine.kind == "ollama" {
+            let models = engine
+                .loaded_models
+                .iter()
+                .map(|m| format!("{} {}", m.name, bytes(m.size_bytes)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let state = if models.is_empty() {
+                "idle".into()
+            } else {
+                format!("loaded: {models}")
+            };
+            let container = engine
+                .container
+                .as_ref()
+                .map(|c| format!(" [{c}]"))
+                .unwrap_or_default();
+            f.render_widget(
+                Paragraph::new(format!("ollama:{} {state}{container}", engine.port))
+                    .style(t.main()),
+                row,
+            );
+            continue;
+        }
+
+        let prefix = format!(
+            "{}:{} {}",
+            engine.kind,
+            engine.port,
+            engine.model.as_deref().unwrap_or("")
+        );
+        let prefix_width = Line::from(prefix.as_str()).width();
+        f.render_widget(Paragraph::new(prefix).style(t.main()), row);
+        if prefix_width >= usize::from(row.width) {
+            continue;
+        }
+        let mut x = row.x + prefix_width as u16;
+        if let Some(kv) = engine.kv_cache_pct.get() {
+            let suffix = format!(" {kv:.0}%");
+            let needed = 5 + 10 + Line::from(suffix.as_str()).width();
+            if needed > usize::from(row.right() - x) {
+                continue;
+            }
+            engine_piece(f, row, &mut x, "  KV ".into(), t.main());
+            meter(
+                f.buffer_mut(),
+                Rect::new(x, row.y, 10, 1),
+                kv / 100.0,
+                Grad::Used,
+                t,
+            );
+            x += 10;
+            engine_piece(f, row, &mut x, suffix, t.grad(Grad::Used, kv));
+        } else if !engine_piece(f, row, &mut x, "  KV n/a".into(), t.inactive()) {
+            continue;
+        }
+        if !engine_piece(
+            f,
+            row,
+            &mut x,
+            format!(
+                "  run {} wait {}",
+                integer(&engine.running),
+                integer(&engine.waiting)
+            ),
+            t.main(),
+        ) {
+            continue;
+        }
+        let rate = format!(" {} tok/s", rounded(&engine.gen_tokens_per_s));
+        if 2 + 16 + Line::from(rate.as_str()).width() > usize::from(row.right() - x) {
+            continue;
+        }
+        x += 2;
+        let samples = h.engine_gen_tps.get(&engine.port).unwrap_or(&empty);
+        let (samples, _) = autoscale(samples, visible_samples(16, t), 1.0);
+        mini_graph(
+            f.buffer_mut(),
+            Rect::new(x, row.y, 16, 1),
+            &samples,
+            Grad::Download,
+            t,
+        );
+        x += 16;
+        engine_piece(f, row, &mut x, rate, t.main());
+        if let Some(container) = &engine.container {
+            engine_piece(f, row, &mut x, format!("  [{container}]"), t.main());
+        }
+    }
+}
+
+fn visible_processes<'a>(p: &'a [Process], view: &ProcView) -> Vec<&'a Process> {
+    let filter = view.filter.to_lowercase();
+    let mut rows = p
+        .iter()
+        .filter(|p| {
+            filter.is_empty()
+                || [
+                    p.name.as_str(),
+                    p.cmd.as_str(),
+                    p.user.as_str(),
+                    p.container
+                        .as_ref()
+                        .and_then(|c| c.name.as_deref())
+                        .unwrap_or(""),
+                    p.engine.as_deref().unwrap_or(""),
+                ]
+                .iter()
+                .any(|field| field.to_lowercase().contains(&filter))
+        })
+        .collect::<Vec<_>>();
+    rows.sort_unstable_by(|a, b| {
+        let order = match view.sort {
+            SortKey::Footprint => b.footprint_bytes.cmp(&a.footprint_bytes),
+            SortKey::Rss => b.rss_bytes.cmp(&a.rss_bytes),
+            SortKey::Pid => a.pid.cmp(&b.pid),
+            SortKey::Gpu => b
+                .gpu_bytes
+                .as_ref()
+                .and_then(Val::get)
+                .cmp(&a.gpu_bytes.as_ref().and_then(Val::get))
+                .then_with(|| b.gpu_bytes.is_some().cmp(&a.gpu_bytes.is_some())),
+            SortKey::Cpu => match (a.cpu_pct.get(), b.cpu_pct.get()) {
+                (Some(a), Some(b)) => b.total_cmp(&a),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            },
+        };
+        order.then_with(|| a.pid.cmp(&b.pid))
+    });
+    rows
+}
+
+fn cpu_sample(value: f64) -> f64 {
+    if (0.001..0.05).contains(&value) {
+        0.05
+    } else {
+        value.min(1.0)
+    }
+}
+
+pub fn processes(
+    f: &mut Frame,
+    area: Rect,
+    p: &[Process],
+    view: &ProcView,
+    h: &History,
+    alerts: &[&Alert],
+    t: &Theme,
+) {
+    if area.width < 3 || area.height < 2 {
+        return;
+    }
+    let level = box_level(Level::Ok, alerts);
+    let border = btop_box("proc", BoxKind::Proc, level, t);
+    let inner = border.inner(area);
+    f.render_widget(border, area);
+    let sort = Line::from(vec![
+        Span::styled("s", t.hi()),
+        Span::styled(format!("ort:{}", view.sort.label()), t.main()),
+    ]);
+    if let Some(sort_area) = tab(
+        f.buffer_mut(),
+        area,
+        true,
+        TabPos::Left(7),
+        sort,
+        t.outline(BoxKind::Proc, level),
+    ) {
+        tab(
+            f.buffer_mut(),
+            area,
+            true,
+            TabPos::Left(sort_area.right().saturating_sub(area.x + 2) + 1),
+            Line::from(vec![
+                Span::styled("/", t.hi()),
+                Span::styled(
+                    format!(
+                        " filter:{}{}",
+                        view.filter,
+                        if view.editing_filter { "▏" } else { "" }
+                    ),
+                    t.main(),
+                ),
+            ]),
+            t.outline(BoxKind::Proc, level),
+        );
+    }
+    draw_alert_tabs(f, area, alerts, t);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    // Keep the old peak-column thresholds; CMD gives up space before fixed columns.
+    let shown = [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        area.width >= 100,
+        true,
+        area.width >= 90,
+        true,
+        true,
+        true,
+    ];
+    let widths = [7, 9, 22, 6, 5, 9, 9, 9, 9, 10, 13, 0];
+    let columns = Layout::horizontal(widths.into_iter().zip(shown).filter_map(|(width, shown)| {
+        shown.then_some(if width == 0 {
+            Constraint::Min(0)
+        } else {
+            Constraint::Length(width)
+        })
+    }))
+    .spacing(1)
+    .split(Rect::new(inner.x, inner.y, inner.width, 1));
+    let headings = [
+        "PID",
+        "USER",
+        "NAME",
+        "CPU%",
+        "",
+        "RSS",
+        "PEAK RSS",
+        "GPU",
+        "PEAK GPU",
+        "FOOTPRINT",
+        "HINT",
+        "CMD",
+    ];
+    for (heading, cell) in headings
+        .into_iter()
+        .zip(shown)
+        .filter_map(|(heading, shown)| shown.then_some(heading))
+        .zip(columns.iter())
+    {
+        f.render_widget(Paragraph::new(heading).style(t.title()), *cell);
+    }
+
+    let mut rows = visible_processes(p, view);
+    rows.truncate(usize::from(inner.height.saturating_sub(1)));
+    let max_footprint = rows
+        .iter()
+        .map(|p| p.footprint_bytes)
+        .max()
+        .unwrap_or(0)
+        .max(1) as f64;
+    let fade_denominator = rows.len().saturating_sub(1).max(1) as f64;
+    let empty = VecDeque::new();
+    for (i, process) in rows.iter().enumerate() {
+        let base = t.fade(i as f64 / fade_denominator * 0.6);
+        let y = inner.y + 1 + i as u16;
+        let mut name = process.name.clone();
+        if let Some(engine) = &process.engine
+            && !process.name.to_lowercase().contains(engine)
+        {
+            name.push_str(&format!(" {engine}"));
+        }
+        if let Some(container) = &process.container {
+            name.push_str(&format!(
+                " [{}]",
+                container.name.as_deref().unwrap_or(&container.id)
+            ));
+        }
+        let cells = [
+            (process.pid.to_string(), base),
+            (process.user.clone(), base),
+            (name, base),
+            (
+                val(&process.cpu_pct, |v| format!("{v:.1}")),
+                process
+                    .cpu_pct
+                    .get()
+                    .map(|v| t.grad(Grad::Process, v.min(100.0)))
+                    .unwrap_or(base),
+            ),
+            (String::new(), base),
+            (
+                bytes(process.rss_bytes),
+                t.grad(
+                    Grad::Process,
+                    process.rss_bytes as f64 / max_footprint * 100.0,
+                ),
+            ),
+            (bytes(process.peak_rss_bytes), base),
+            (
+                process.gpu_bytes.as_ref().map(amount).unwrap_or_default(),
+                t.seg(Seg::Gpu),
+            ),
+            (
+                process.peak_gpu_bytes.map(bytes).unwrap_or_default(),
+                t.seg(Seg::Gpu),
+            ),
+            (
+                bytes(process.footprint_bytes),
+                t.grad(
+                    Grad::Process,
+                    process.footprint_bytes as f64 / max_footprint * 100.0,
+                ),
+            ),
+            (process.hints.join(", "), t.level(Level::Warn)),
+            (process.cmd.clone(), base),
+        ];
+        for ((index, (text, style)), cell) in cells
+            .into_iter()
+            .enumerate()
+            .zip(shown)
+            .filter_map(|(cell, shown)| shown.then_some(cell))
+            .zip(columns.iter())
+        {
+            let cell = Rect::new(cell.x, y, cell.width, 1);
+            if index == 4 {
+                let samples = h
+                    .proc_cpu
+                    .get(&(process.pid, process.start_ticks))
+                    .unwrap_or(&empty);
+                let adjusted;
+                let samples = if samples.iter().any(|v| cpu_sample(*v) != *v) {
+                    adjusted = samples.iter().map(|v| cpu_sample(*v)).collect();
+                    &adjusted
+                } else {
+                    samples
+                };
+                mini_graph(f.buffer_mut(), cell, samples, Grad::Process, t);
+            } else {
+                f.render_widget(Paragraph::new(text).style(style), cell);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Container, LoadedModel};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+
+    fn process(pid: u32, name: &str, gpu: Option<Val<u64>>, cpu: Val<f64>, rss: u64) -> Process {
+        Process {
+            pid,
+            start_ticks: 1,
+            user: "user".into(),
+            name: name.into(),
+            cmd: format!("/bin/{name}"),
+            cpu_pct: cpu,
+            rss_bytes: rss,
+            anon_bytes: rss,
+            footprint_bytes: rss + gpu.as_ref().and_then(Val::get).unwrap_or(0),
+            gpu_bytes: gpu,
+            peak_rss_bytes: rss,
+            peak_gpu_bytes: None,
+            container: None,
+            engine: None,
+            hints: Vec::new(),
+        }
+    }
+
+    fn engine(kind: &str) -> Engine {
+        Engine {
+            kind: kind.into(),
+            port: 8000,
+            model: Some("test-model".into()),
+            running: Val::Ok(2),
+            waiting: Val::Ok(1),
+            kv_cache_pct: Val::Ok(50.0),
+            prompt_tokens_per_s: Val::Ok(10.0),
+            gen_tokens_per_s: Val::Ok(42.0),
+            loaded_models: Vec::new(),
+            pid: None,
+            container: Some("inference".into()),
+        }
+    }
+
+    fn row(buf: &Buffer, y: u16) -> String {
+        (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
+    }
+
+    #[test]
+    fn process_filter_and_all_sort_orders() {
+        let mut p = vec![
+            process(40, "low", None, Val::Ok(5.0), 500),
+            process(30, "gpu", Some(Val::Ok(1000)), Val::Ok(10.0), 100),
+            process(
+                20,
+                "hidden",
+                Some(Val::na("unknown size")),
+                Val::na("warming up"),
+                200,
+            ),
+            process(10, "fast", Some(Val::Ok(0)), Val::Ok(90.0), 50),
+        ];
+        p[1].engine = Some("vllm".into());
+        p[1].container = Some(Container {
+            id: "abcdef".into(),
+            name: Some("QBench".into()),
+        });
+        p[0].user = "Jared".into();
+        for (sort, expected) in [
+            (SortKey::Footprint, vec![30, 40, 20, 10]),
+            (SortKey::Gpu, vec![30, 10, 20, 40]),
+            (SortKey::Cpu, vec![10, 30, 40, 20]),
+            (SortKey::Rss, vec![40, 20, 30, 10]),
+            (SortKey::Pid, vec![10, 20, 30, 40]),
+        ] {
+            let view = ProcView {
+                sort,
+                ..Default::default()
+            };
+            assert_eq!(
+                visible_processes(&p, &view)
+                    .iter()
+                    .map(|p| p.pid)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            let mut terminal = Terminal::new(TestBackend::new(200, 10)).unwrap();
+            terminal
+                .draw(|f| {
+                    processes(
+                        f,
+                        f.area(),
+                        &p,
+                        &view,
+                        &History::default(),
+                        &[],
+                        &Theme::off(),
+                    )
+                })
+                .unwrap();
+            for (i, pid) in expected.iter().enumerate() {
+                assert_eq!(
+                    row(terminal.backend().buffer(), i as u16 + 2)
+                        .trim_start_matches('│')
+                        .split_whitespace()
+                        .next(),
+                    Some(pid.to_string().as_str())
+                );
+            }
+        }
+        for (filter, expected) in [
+            ("QBEnch", vec![30]),
+            ("VLLM", vec![30]),
+            ("JARED", vec![40]),
+            ("/bin/fast", vec![10]),
+            ("HIDDEN", vec![20]),
+            ("missing", vec![]),
+        ] {
+            let view = ProcView {
+                filter: filter.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                visible_processes(&p, &view)
+                    .iter()
+                    .map(|p| p.pid)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+        let view = ProcView {
+            filter: "QBENCH".into(),
+            editing_filter: true,
+            ..Default::default()
+        };
+        let mut terminal = Terminal::new(TestBackend::new(200, 6)).unwrap();
+        terminal
+            .draw(|f| {
+                processes(
+                    f,
+                    f.area(),
+                    &p,
+                    &view,
+                    &History::default(),
+                    &[],
+                    &Theme::off(),
+                )
+            })
+            .unwrap();
+        assert!(row(terminal.backend().buffer(), 0).contains("filter:QBENCH▏"));
+        assert!(row(terminal.backend().buffer(), 2).contains("QBench"));
+        assert!(!row(terminal.backend().buffer(), 3).contains("hidden"));
+    }
+
+    #[test]
+    fn process_graph_identity_zero_footprints_and_alerts() {
+        let p = [process(7, "worker", None, Val::Ok(0.1), 0)];
+        let mut h = History::default();
+        h.proc_cpu.insert((7, 1), VecDeque::from([2.0; 10]));
+        // A reused PID must not borrow the previous process's graph.
+        h.proc_cpu.insert((7, 2), VecDeque::from([0.001; 10]));
+        let alert = Alert {
+            level: Level::Warn,
+            source: "process".into(),
+            message: "loading copy?".into(),
+        };
+        let mut terminal = Terminal::new(TestBackend::new(200, 6)).unwrap();
+        terminal
+            .draw(|f| {
+                processes(
+                    f,
+                    f.area(),
+                    &p,
+                    &ProcView::default(),
+                    &h,
+                    &[&alert],
+                    &Theme::off(),
+                )
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        assert!(row(buf, 2).contains("⣿⣿⣿⣿⣿"));
+        assert!(!row(buf, 2).contains("⣀⣀⣀⣀⣀"));
+        assert!(row(buf, 5).contains("loading copy?"));
+        assert_eq!(cpu_sample(2.0), 1.0);
+        assert_eq!(cpu_sample(0.0), 0.0);
+        assert_eq!(cpu_sample(0.001), 0.05);
+        assert_eq!(cpu_sample(0.0005), 0.0005);
+    }
+
+    #[test]
+    fn process_peak_columns_keep_the_old_drop_thresholds() {
+        let mut p = process(7, "worker", Some(Val::Ok(4 << 20)), Val::Ok(25.0), 2 << 20);
+        p.peak_rss_bytes = 8 << 20;
+        p.peak_gpu_bytes = Some(16 << 20);
+        p.cmd = "command-with-a-long-tail".repeat(5);
+        for width in [80, 95, 100, 120, 200] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 5)).unwrap();
+            terminal
+                .draw(|f| {
+                    processes(
+                        f,
+                        f.area(),
+                        std::slice::from_ref(&p),
+                        &ProcView::default(),
+                        &History::default(),
+                        &[],
+                        &Theme::off(),
+                    )
+                })
+                .unwrap();
+            let header = row(terminal.backend().buffer(), 1);
+            assert!(!header.contains("PEAK RSS") || width >= 100);
+            assert!(!header.contains("PEAK GPU") || width >= 90);
+            if width == 200 {
+                assert!(header.contains("PEAK RSS"));
+                assert!(header.contains("PEAK GPU"));
+                let values = row(terminal.backend().buffer(), 2);
+                for value in [
+                    "2.0 MiB",
+                    "8.0 MiB",
+                    "4.0 MiB",
+                    "16.0 MiB",
+                    "command-with-a-long-tail",
+                ] {
+                    assert!(values.contains(value), "{value}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn engine_kv_graph_and_ollama_states() {
+        let mut ollama = engine("ollama");
+        ollama.port = 11434;
+        let mut e = vec![engine("vllm"), ollama.clone()];
+        ollama.port = 11435;
+        ollama.loaded_models.push(LoadedModel {
+            name: "qwen".into(),
+            size_bytes: 1 << 30,
+        });
+        e.push(ollama);
+        let mut h = History::default();
+        h.engine_gen_tps.insert(8000, VecDeque::from([21.0, 42.0]));
+        let mut terminal = Terminal::new(TestBackend::new(180, engines_height(&e))).unwrap();
+        terminal
+            .draw(|f| engines(f, f.area(), &e, &h, &Theme::off()))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let vllm = row(buf, 1);
+        assert!(vllm.contains("KV ■■■■■····· 50%"));
+        assert!(vllm.contains("run 2 wait 1"));
+        assert!(vllm.contains("42 tok/s"));
+        assert!(vllm.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c)));
+        assert!(row(buf, 2).contains("ollama:11434 idle"));
+        assert!(row(buf, 3).contains("ollama:11435 loaded: qwen 1.0 GiB"));
+        assert_eq!(engines_height(&[]), 0);
+    }
+
+    #[test]
+    fn tiny_panels_stay_inside_their_area() {
+        let p = [process(1, "worker", None, Val::Ok(0.0), 0)];
+        let e = [engine("vllm")];
+        for width in [0, 1, 2, 3, 10, 40] {
+            for height in [0, 1, 2, 3, 6] {
+                let mut terminal = Terminal::new(TestBackend::new(50, 12)).unwrap();
+                terminal
+                    .draw(|f| {
+                        let area = Rect::new(3, 2, width, height);
+                        processes(
+                            f,
+                            area,
+                            &p,
+                            &ProcView::default(),
+                            &History::default(),
+                            &[],
+                            &Theme::default_truecolor(),
+                        );
+                        engines(
+                            f,
+                            area,
+                            &e,
+                            &History::default(),
+                            &Theme::default_truecolor(),
+                        );
+                    })
+                    .unwrap();
+                let buf = terminal.backend().buffer();
+                for y in 0..12 {
+                    for x in 0..50 {
+                        if x < 3 || x >= 3 + width || y < 2 || y >= 2 + height {
+                            assert_eq!(buf[(x, y)].symbol(), " ");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
