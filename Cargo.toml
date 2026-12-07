@@ -10,6 +10,8 @@ homepage = "https://github.com/jaredlyon/gracetop"
 readme = "README.md"
 keywords = ["dgx-spark", "gb10", "nvml", "tui", "monitor"]
 categories = ["command-line-utilities"]
+# Recorded fixtures (~46 MB) and screenshots exceed crates.io's 10 MB limit; they live in the git repo only.
+exclude = ["tests/fixtures", "docs/screenshots"]
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }

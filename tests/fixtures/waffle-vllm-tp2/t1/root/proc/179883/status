@@ -19,10 +19,10 @@ VmPeak:	   22268 kB
 VmSize:	   22268 kB
 VmLck:	       0 kB
 VmPin:	       0 kB
-VmHWM:	    3384 kB
-VmRSS:	    3384 kB
+VmHWM:	    3380 kB
+VmRSS:	    3380 kB
 RssAnon:	    1464 kB
-RssFile:	    1920 kB
+RssFile:	    1916 kB
 RssShmem:	       0 kB
 VmData:	     824 kB
 VmStk:	     272 kB

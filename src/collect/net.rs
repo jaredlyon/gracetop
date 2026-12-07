@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::model::{Net, NetIface, NetLink, Peer, Val};
@@ -21,12 +21,32 @@ impl NetCollector {
         let mut rdma = BTreeMap::new();
         for dev in host.list("/sys/class/infiniband").unwrap_or_default() {
             let base = format!("/sys/class/infiniband/{dev}");
-            let rx = number(host, &format!("{base}/ports/1/counters/port_rcv_data"))
-                .and_then(|v| v.checked_mul(4));
-            let tx = number(host, &format!("{base}/ports/1/counters/port_xmit_data"))
-                .and_then(|v| v.checked_mul(4));
-            for iface in host.list(&format!("{base}/device/net")).unwrap_or_default() {
-                rdma.insert(iface, (dev.clone(), rx, tx));
+            let ports = host.list(&format!("{base}/ports")).unwrap_or_default();
+            for port in &ports {
+                let port_base = format!("{base}/ports/{port}");
+                let rx = number(host, &format!("{port_base}/counters/port_rcv_data"))
+                    .and_then(|v| v.checked_mul(4));
+                let tx = number(host, &format!("{port_base}/counters/port_xmit_data"))
+                    .and_then(|v| v.checked_mul(4));
+                let ndevs = format!("{port_base}/gid_attrs/ndevs");
+                let mut ifaces: BTreeSet<_> = host
+                    .list(&ndevs)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|index| host.read(&format!("{ndevs}/{index}")).ok())
+                    .map(|name| name.trim().to_owned())
+                    .filter(|name| !name.is_empty())
+                    .collect();
+                // Older fixtures lack GID mappings; infer only an unambiguous one-to-one link.
+                if ifaces.is_empty() && ports.len() == 1 {
+                    let names = host.list(&format!("{base}/device/net")).unwrap_or_default();
+                    if names.len() == 1 {
+                        ifaces.extend(names);
+                    }
+                }
+                for iface in ifaces {
+                    rdma.insert(iface, (dev.clone(), rx, tx));
+                }
             }
         }
 
@@ -42,9 +62,16 @@ impl NetCollector {
                 continue;
             }
             let base = format!("/sys/class/net/{iface}");
-            let up = host
-                .read(&format!("{base}/operstate"))
-                .is_ok_and(|s| s.trim() == "up");
+            let up =
+                host.read(&format!("{base}/operstate"))
+                    .is_ok_and(|state| match state.trim() {
+                        "up" => true,
+                        "unknown" => host.read(&format!("{base}/flags")).is_ok_and(|flags| {
+                            u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16)
+                                .is_ok_and(|flags| flags & 0x1 != 0)
+                        }),
+                        _ => false,
+                    });
             let driver = host.read_link(&format!("{base}/device/driver")).ok();
             let is_cx7 = driver
                 .as_deref()
@@ -117,7 +144,8 @@ impl NetCollector {
             arp.lines().skip(1).find_map(|line| {
                 let fields: Vec<_> = line.split_whitespace().collect();
                 if fields.len() < 6
-                    || fields[2] != "0x2"
+                    || !u32::from_str_radix(fields[2].trim_start_matches("0x"), 16)
+                        .is_ok_and(|flags| flags & 0x2 != 0)
                     || !links.iter().any(|link| link.up && link.iface == fields[5])
                 {
                     return None;
@@ -175,6 +203,7 @@ mod tests {
                 page_size: 4096,
                 clock_ticks: 100,
                 redacted: true,
+                step_dt_ms: Vec::new(),
             },
         )
         .unwrap()
@@ -236,5 +265,149 @@ mod tests {
         assert_eq!(down.links[0].rx_bytes_per_s, Val::na("link down"));
         assert_eq!(down.links[0].rdma_rx_bytes_per_s, Val::na("link down"));
         assert!(down.peer.is_none());
+    }
+
+    #[test]
+    fn unknown_operstate_uses_administrative_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (iface, state, flags) in [
+            ("tailscale0", "unknown", "0x1091\n"),
+            ("tun0", "unknown", "0x1090\n"),
+            ("tun1", "down", "0x1091\n"),
+        ] {
+            let base = format!("/sys/class/net/{iface}");
+            put(root, &format!("{base}/operstate"), state);
+            put(root, &format!("{base}/flags"), flags);
+            put(root, &format!("{base}/statistics/rx_bytes"), "100");
+            put(root, &format!("{base}/statistics/tx_bytes"), "200");
+        }
+        let cfg = Config::default();
+        let ctx = Ctx {
+            now_unix_ms: 0,
+            dt_secs: Some(2.0),
+            cfg: &cfg,
+        };
+        let mut collector = NetCollector::new();
+        collector.sample(&host(root), &ctx);
+        for iface in ["tailscale0", "tun0", "tun1"] {
+            let base = format!("/sys/class/net/{iface}/statistics");
+            put(root, &format!("{base}/rx_bytes"), "300");
+            put(root, &format!("{base}/tx_bytes"), "500");
+        }
+        let net = collector.sample(&host(root), &ctx);
+        let tunnel = net.other.iter().find(|i| i.iface == "tailscale0").unwrap();
+        assert!(tunnel.up);
+        assert_eq!(tunnel.rx_bytes_per_s, Val::Ok(100.0));
+        assert_eq!(tunnel.tx_bytes_per_s, Val::Ok(150.0));
+        for iface in ["tun0", "tun1"] {
+            let down = net.other.iter().find(|i| i.iface == iface).unwrap();
+            assert!(!down.up);
+            assert_eq!(down.rx_bytes_per_s, Val::na("link down"));
+            assert_eq!(down.tx_bytes_per_s, Val::na("link down"));
+        }
+    }
+
+    #[test]
+    fn rdma_ports_map_to_netdevs_and_history_totals() {
+        use crate::sampler::Sampler;
+        use crate::source::nvml::FixtureGpu;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let dev = "/sys/class/infiniband/mlx5_0";
+        for (port, iface, rx, tx) in [(1, "eth0", "1000", "2000"), (2, "eth1", "5000", "8000")] {
+            let base = format!("/sys/class/net/{iface}");
+            put(root, &format!("{base}/operstate"), "up");
+            put(root, &format!("{base}/statistics/rx_bytes"), "100");
+            put(root, &format!("{base}/statistics/tx_bytes"), "200");
+            let base = format!("{dev}/ports/{port}");
+            put(root, &format!("{base}/counters/port_rcv_data"), rx);
+            put(root, &format!("{base}/counters/port_xmit_data"), tx);
+            for index in [0, 1] {
+                put(root, &format!("{base}/gid_attrs/ndevs/{index}"), iface);
+            }
+            fs::create_dir_all(
+                root.join("root")
+                    .join(dev.trim_start_matches('/'))
+                    .join("device/net")
+                    .join(iface),
+            )
+            .unwrap();
+        }
+        fs::write(
+            root.join("links.json"),
+            r#"{"/sys/class/net/eth0/device/driver":"/sys/bus/pci/drivers/mlx5_core","/sys/class/net/eth1/device/driver":"/sys/bus/pci/drivers/mlx5_core"}"#,
+        )
+        .unwrap();
+        let mut sampler = Sampler::new(
+            Box::new(host(root)),
+            Box::new(FixtureGpu::open(root)),
+            Config::default(),
+        );
+        sampler.set_fixed_dt(Some(1.0));
+        sampler.tick();
+        for (port, rx, tx) in [(1, "1100", "2200"), (2, "5900", "8600")] {
+            let base = format!("{dev}/ports/{port}/counters");
+            put(root, &format!("{base}/port_rcv_data"), rx);
+            put(root, &format!("{base}/port_xmit_data"), tx);
+        }
+        sampler.set_sources(Box::new(host(root)), Box::new(FixtureGpu::open(root)));
+        let net = sampler.tick().net;
+        assert_eq!(net.links.len(), 2);
+        for (link, iface, rx, tx) in [
+            (&net.links[0], "eth0", 400.0, 800.0),
+            (&net.links[1], "eth1", 3600.0, 2400.0),
+        ] {
+            assert_eq!(link.iface, iface);
+            assert_eq!(link.rdma_dev.as_deref(), Some("mlx5_0"));
+            assert_eq!(link.rdma_rx_bytes_per_s, Val::Ok(rx));
+            assert_eq!(link.rdma_tx_bytes_per_s, Val::Ok(tx));
+        }
+        let history = sampler.history();
+        assert_eq!(history.fabric_rx_bytes_per_s.back(), Some(&4000.0));
+        assert_eq!(history.fabric_tx_bytes_per_s.back(), Some(&3200.0));
+    }
+
+    #[test]
+    fn arp_accepts_completed_dynamic_and_permanent_neighbors() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "/sys/class/net/eth0/operstate", "up");
+        fs::write(
+            root.join("links.json"),
+            r#"{"/sys/class/net/eth0/device/driver":"/sys/bus/pci/drivers/mlx5_core"}"#,
+        )
+        .unwrap();
+        let cfg = Config::default();
+        let ctx = Ctx {
+            now_unix_ms: 0,
+            dt_secs: None,
+            cfg: &cfg,
+        };
+        let mut collector = NetCollector::new();
+        for (flags, completed) in [
+            ("0x2", true),
+            ("0x6", true),
+            ("0x0", false),
+            ("0x4", false),
+            ("invalid", false),
+        ] {
+            put(
+                root,
+                "/proc/net/arp",
+                &format!(
+                    "IP address HW type Flags HW address Mask Device\n192.0.2.4 0x1 {flags} 02:00:00:00:00:01 * eth0\n"
+                ),
+            );
+            let peer = collector.sample(&host(root), &ctx).peer;
+            if completed {
+                let peer = peer.unwrap();
+                assert_eq!(peer.iface, "eth0");
+                assert_eq!(peer.ip, "192.0.2.4");
+            } else {
+                assert!(peer.is_none(), "{flags}");
+            }
+        }
     }
 }

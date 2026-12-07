@@ -1,7 +1,7 @@
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph, Wrap};
+use ratatui::widgets::{Clear, Paragraph};
 
 use crate::model::{Disk, Level, Thermal};
 use crate::ui::draw;
@@ -10,19 +10,28 @@ use crate::ui::theme::{BoxKind, Seg, Theme};
 
 use super::strip::{smart_text, temperature};
 
-fn overlay(f: &mut Frame, area: Rect, title: &str, lines: Vec<Line<'static>>, t: &Theme) {
-    if area.width < 3 || area.height < 2 {
-        return;
+fn overlay(
+    f: &mut Frame,
+    area: Rect,
+    title: &str,
+    mut lines: Vec<Line<'static>>,
+    offset: &mut usize,
+    t: &Theme,
+) -> (usize, usize) {
+    if area.width < 3 || area.height < 3 {
+        *offset = 0;
+        return (1, 0);
     }
     let width = area.width.min(100);
-    let content_width = usize::from(width - 2).max(1);
-    let rows = lines
-        .iter()
-        .map(|l| l.width().div_ceil(content_width).max(1))
-        .sum::<usize>();
+    let rows = lines.len();
     let height = area
         .height
         .min(rows.saturating_add(2).min(usize::from(u16::MAX)) as u16);
+    let page = usize::from(height.saturating_sub(2));
+    let max_offset = rows.saturating_sub(page);
+    *offset = (*offset).min(max_offset);
+    drop(lines.drain(..*offset));
+    lines.truncate(page);
     let centered = Rect::new(
         area.x + (area.width - width) / 2,
         area.y + (area.height - height) / 2,
@@ -31,51 +40,67 @@ fn overlay(f: &mut Frame, area: Rect, title: &str, lines: Vec<Line<'static>>, t:
     );
     f.render_widget(Clear, centered);
     f.render_widget(
-        Paragraph::new(lines)
-            .style(t.main())
-            .wrap(Wrap { trim: false })
-            .block(draw::btop_box(title, BoxKind::Thermal, Level::Ok, t)),
+        Paragraph::new(lines).style(t.main()).block(draw::btop_box(
+            title,
+            BoxKind::Thermal,
+            Level::Ok,
+            t,
+        )),
         centered,
     );
+    (page.max(1), max_offset)
 }
 
-pub fn help_overlay(f: &mut Frame, area: Rect, t: &Theme) {
+pub fn help_overlay(f: &mut Frame, area: Rect, offset: &mut usize, t: &Theme) -> (usize, usize) {
     let mut lines = [
         "q / Ctrl-C  quit",
         "s  cycle process sort",
         "/  filter · Enter keeps · Esc clears",
         "t  full thermals / SMART",
         "h / ?  help · Esc closes overlay",
-        "+  longer refresh interval · -  shorter refresh interval",
+        "↑ / ↓ / PgUp / PgDn / Home / End",
+        "  scroll overlay",
+        "+  longer refresh interval",
+        "-  shorter refresh interval",
         "",
     ]
     .into_iter()
     .map(|s| Line::styled(s, t.main()))
     .collect::<Vec<_>>();
     let meanings = [
-        "NVML unified-memory process allocations",
-        "anonymous host application memory",
-        "shared memory",
-        "non-reclaimable kernel, stacks and page tables",
-        "reclaimable file cache and buffers",
-        "signed residual; negative means overlap",
-        "completely unused physical memory",
+        ("NVML unified-memory", "process allocations"),
+        ("anonymous host application", "memory"),
+        ("shared memory", ""),
+        ("non-reclaimable kernel,", "stacks and page tables"),
+        ("reclaimable file cache", "and buffers"),
+        ("signed residual;", "negative means overlap"),
+        ("completely unused", "physical memory"),
     ];
-    for (seg, meaning) in Seg::ALL.into_iter().zip(meanings) {
+    for (seg, (meaning, rest)) in Seg::ALL.into_iter().zip(meanings) {
         lines.push(Line::from(vec![
             Span::styled(format!("{} {}", seg.fill(), seg.label()), t.seg(seg)),
             Span::styled(format!(" — {meaning}"), t.main()),
         ]));
+        if !rest.is_empty() {
+            lines.push(Line::styled(format!("  {rest}"), t.main()));
+        }
     }
     lines.push(Line::styled(format!("theme: {}", t.name), t.main()));
     lines.push(Line::styled(
-        "Every number and its source: METRICS.md",
+        "Every number's source: METRICS.md",
         t.inactive(),
     ));
-    overlay(f, area, "help · h / Esc closes", lines, t);
+    overlay(f, area, "help · h / Esc closes", lines, offset, t)
 }
 
-pub fn thermal_overlay(f: &mut Frame, area: Rect, th: &Thermal, d: &Disk, t: &Theme) {
+pub fn thermal_overlay(
+    f: &mut Frame,
+    area: Rect,
+    th: &Thermal,
+    d: &Disk,
+    offset: &mut usize,
+    t: &Theme,
+) -> (usize, usize) {
     let mut lines = th
         .sensors
         .iter()
@@ -117,7 +142,14 @@ pub fn thermal_overlay(f: &mut Frame, area: Rect, th: &Thermal, d: &Disk, t: &Th
         ));
         lines.push(Line::from(spans));
     }
-    overlay(f, area, "thermals / SMART · t / Esc closes", lines, t);
+    overlay(
+        f,
+        area,
+        "thermals / SMART · t / Esc closes",
+        lines,
+        offset,
+        t,
+    )
 }
 
 #[cfg(test)]
@@ -126,6 +158,35 @@ mod tests {
     use crate::model::{BlockDev, PowerRail, Sensor, Smart, Val};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn overlay_counts_logical_rows_and_clamps_scroll_after_resize() {
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        let mut offset = usize::MAX;
+        terminal
+            .draw(|f| {
+                let (page, max_offset) = overlay(
+                    f,
+                    f.area(),
+                    "details",
+                    vec![Line::from("界".repeat(40)), Line::from("final row")],
+                    &mut offset,
+                    &Theme::off(),
+                );
+                assert_eq!(page, 2);
+                assert_eq!(max_offset, 0);
+            })
+            .unwrap();
+        assert_eq!(offset, 0);
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("final row"));
+    }
 
     #[test]
     fn overlays_render_at_small_and_large_sizes_with_full_details_when_they_fit() {
@@ -161,7 +222,11 @@ mod tests {
         for (width, height) in [(40, 12), (200, 50), (1, 1)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             let t = Theme::off();
-            terminal.draw(|f| help_overlay(f, f.area(), &t)).unwrap();
+            terminal
+                .draw(|f| {
+                    help_overlay(f, f.area(), &mut 0, &t);
+                })
+                .unwrap();
             if width == 200 {
                 let text: String = terminal
                     .backend()
@@ -171,12 +236,15 @@ mod tests {
                     .map(|c| c.symbol())
                     .collect();
                 assert!(text.contains("cycle process sort"));
-                assert!(text.contains("signed residual; negative means overlap"));
+                assert!(text.contains("signed residual;"));
+                assert!(text.contains("negative means overlap"));
                 assert!(text.contains("theme: Default"));
-                assert!(text.contains("Every number and its source: METRICS.md"));
+                assert!(text.contains("Every number's source: METRICS.md"));
             }
             terminal
-                .draw(|f| thermal_overlay(f, f.area(), &th, &d, &t))
+                .draw(|f| {
+                    thermal_overlay(f, f.area(), &th, &d, &mut 0, &t);
+                })
                 .unwrap();
             if width == 200 {
                 let text: String = terminal

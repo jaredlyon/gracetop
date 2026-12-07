@@ -20,8 +20,8 @@ VmSize:	   21448 kB
 VmLck:	       0 kB
 VmPin:	       0 kB
 VmHWM:	   12380 kB
-VmRSS:	   12080 kB
-RssAnon:	    2108 kB
+VmRSS:	   12092 kB
+RssAnon:	    2120 kB
 RssFile:	    9972 kB
 RssShmem:	       0 kB
 VmData:	    1664 kB
@@ -55,5 +55,5 @@ Cpus_allowed:	e7f9f
 Cpus_allowed_list:	0-4,7-14,17-19
 Mems_allowed:	00000000,00000001
 Mems_allowed_list:	0
-voluntary_ctxt_switches:	5619
-nonvoluntary_ctxt_switches:	70
+voluntary_ctxt_switches:	7177
+nonvoluntary_ctxt_switches:	78

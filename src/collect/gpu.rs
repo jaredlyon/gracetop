@@ -56,7 +56,7 @@ impl GpuCollector {
         let mut has_unified = false;
         let mut alerts = Vec::new();
         for device in devices {
-            let unified = device.memory_total_bytes.is_none();
+            let unified = device.memory_total_bytes.is_none() && device.memory_error.is_none();
             has_unified |= unified;
             let alloc_bytes = match &device.processes {
                 Ok(processes) => {
@@ -123,7 +123,6 @@ impl GpuCollector {
                     ),
                 });
             }
-            let elapsed = self.stuck_secs.entry(device.index).or_default();
             match (
                 device.util_gpu_pct,
                 device.sm_clock_mhz,
@@ -131,14 +130,17 @@ impl GpuCollector {
                 device.throttle_reasons,
                 ctx.dt_secs,
             ) {
-                (Some(util), Some(clock), Some(max), Some(reasons), Some(dt))
+                (Some(util), Some(clock), Some(max), Some(reasons), dt)
                     if util >= ctx.cfg.stuck_min_util_pct
                         && f64::from(clock) < ctx.cfg.stuck_clock_frac * f64::from(max)
-                        && reasons & THROTTLE_SLOWDOWN_MASK == 0
-                        && dt.is_finite()
-                        && dt > 0.0 =>
+                        && reasons & THROTTLE_SLOWDOWN_MASK == 0 =>
                 {
-                    *elapsed += dt;
+                    let dt = dt.filter(|dt| dt.is_finite() && *dt > 0.0);
+                    let elapsed = self
+                        .stuck_secs
+                        .entry(device.index)
+                        .and_modify(|elapsed| *elapsed = dt.map_or(0.0, |dt| *elapsed + dt))
+                        .or_default();
                     if *elapsed >= ctx.cfg.stuck_secs as f64 {
                         alerts.push(Alert {
                             level: Level::Warn,
@@ -151,7 +153,9 @@ impl GpuCollector {
                         });
                     }
                 }
-                _ => *elapsed = 0.0,
+                _ => {
+                    self.stuck_secs.remove(&device.index);
+                }
             }
             panel.push(GpuDevice {
                 index: device.index,
@@ -159,11 +163,15 @@ impl GpuCollector {
                 unified,
                 vram_total_bytes: if unified {
                     Val::na("unified memory")
+                } else if let Some(error) = &device.memory_error {
+                    Val::na(error)
                 } else {
                     measured(device.memory_total_bytes)
                 },
                 vram_used_bytes: if unified {
                     Val::na("unified memory")
+                } else if let Some(error) = &device.memory_error {
+                    Val::na(error)
                 } else {
                     measured(device.memory_used_bytes)
                 },
@@ -238,6 +246,7 @@ mod tests {
             uuid: None,
             memory_total_bytes: None,
             memory_used_bytes: None,
+            memory_error: None,
             util_gpu_pct: Some(96),
             sm_clock_mhz: Some(2476),
             sm_clock_max_mhz: Some(3003),
@@ -383,6 +392,50 @@ mod tests {
     }
 
     #[test]
+    fn qualifying_warmup_observation_starts_low_clock_run() {
+        let cfg = Config::default();
+        let mut ctx = Ctx {
+            now_unix_ms: 0,
+            dt_secs: None,
+            cfg: &cfg,
+        };
+        let mut gpu = device(0);
+        gpu.sm_clock_mhz = Some(600);
+        let mut collector = GpuCollector::new();
+        assert!(collector.sample(&raw(vec![gpu.clone()]), &ctx).2.is_empty());
+        ctx.dt_secs = Some(cfg.stuck_secs as f64);
+        assert_eq!(collector.sample(&raw(vec![gpu]), &ctx).2.len(), 1);
+    }
+
+    #[test]
+    fn first_low_clock_observation_does_not_credit_preceding_interval() {
+        let cfg = Config {
+            stuck_secs: 30,
+            ..Config::default()
+        };
+        let ctx = Ctx {
+            now_unix_ms: 0,
+            dt_secs: Some(60.0),
+            cfg: &cfg,
+        };
+        for idle in [false, true] {
+            let mut collector = GpuCollector::new();
+            let mut gpu = device(0);
+            if idle {
+                gpu.sm_clock_mhz = Some(600);
+                gpu.util_gpu_pct = Some(0);
+            }
+            assert!(collector.sample(&raw(vec![gpu.clone()]), &ctx).2.is_empty());
+            gpu.sm_clock_mhz = Some(600);
+            gpu.util_gpu_pct = Some(96);
+            assert!(collector.sample(&raw(vec![gpu.clone()]), &ctx).2.is_empty());
+            let alerts = collector.sample(&raw(vec![gpu]), &ctx).2;
+            assert_eq!(alerts.len(), 1);
+            assert!(alerts[0].message.contains("for 60s"));
+        }
+    }
+
+    #[test]
     fn stuck_clock_requires_consecutive_seconds_and_known_reasons() {
         let cfg = Config {
             stuck_secs: 3,
@@ -402,7 +455,7 @@ mod tests {
         gpu.util_gpu_pct = Some(0);
         assert!(collector.sample(&raw(vec![gpu.clone()]), &ctx).2.is_empty());
         gpu.util_gpu_pct = Some(96);
-        for _ in 0..2 {
+        for _ in 0..3 {
             assert!(collector.sample(&raw(vec![gpu.clone()]), &ctx).2.is_empty());
         }
         let alerts = collector.sample(&raw(vec![gpu.clone()]), &ctx).2;
@@ -425,9 +478,32 @@ mod tests {
         gpu.throttle_reasons = Some(0);
         assert!(collector.sample(&raw(vec![gpu.clone()]), &ctx).2.is_empty());
         ctx.dt_secs = Some(0.5);
+        assert!(collector.sample(&raw(vec![gpu.clone()]), &ctx).2.is_empty());
+        ctx.dt_secs = Some(2.5);
         assert_eq!(collector.sample(&raw(vec![gpu.clone()]), &ctx).2.len(), 1);
         assert!(collector.sample(&raw(Vec::new()), &ctx).2.is_empty());
         assert!(collector.sample(&raw(vec![gpu]), &ctx).2.is_empty());
+    }
+
+    #[test]
+    fn memory_query_failure_does_not_classify_discrete_gpu_as_unified() {
+        let cfg = Config::default();
+        let ctx = Ctx {
+            now_unix_ms: 0,
+            dt_secs: None,
+            cfg: &cfg,
+        };
+        let mut gpu = device(0);
+        gpu.name = "NVIDIA RTX 4090".into();
+        gpu.memory_error = Some("permission denied".into());
+        gpu.processes = Ok(vec![proc(1, Some(100), false)]);
+        let (panel, allocation, _) = GpuCollector::new().sample(&raw(vec![gpu]), &ctx);
+        let gpu = &panel.devices.ok().unwrap()[0];
+        assert!(!gpu.unified);
+        assert_eq!(gpu.vram_total_bytes, Val::na("permission denied"));
+        assert_eq!(gpu.vram_used_bytes, Val::na("permission denied"));
+        assert_eq!(gpu.alloc_bytes, Val::Ok(100));
+        assert_eq!(allocation.unified_bytes, Val::na("no unified-memory GPU"));
     }
 
     #[test]

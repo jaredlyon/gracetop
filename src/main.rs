@@ -10,6 +10,7 @@ mod ui;
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
@@ -72,6 +73,9 @@ struct Cli {
     /// Disable terminal colors (also honors NO_COLOR)
     #[arg(long)]
     no_color: bool,
+    /// Show process CPU usage per core instead of as a share of all CPUs
+    #[arg(long)]
+    proc_per_core: bool,
     /// Write the generated man page to stdout, then exit
     #[arg(long)]
     man: bool,
@@ -88,6 +92,7 @@ impl Cli {
         if let Some(color) = self.color {
             cfg.color = color;
         }
+        cfg.proc_per_core |= self.proc_per_core;
         // One-shot modes take few ticks; re-probe engines on every one so each recorded step has its bodies.
         if self.json || self.record.is_some() {
             cfg.engine_period_ms = cfg.engine_period_ms.min(cfg.interval_ms);
@@ -136,7 +141,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: &Cli, cfg: Config) -> Result<(), Box<dyn Error>> {
+fn run(cli: &Cli, mut cfg: Config) -> Result<(), Box<dyn Error>> {
     if let Some(dir) = &cli.record {
         return record(dir, cli.steps, !cli.no_redact, cfg);
     }
@@ -155,6 +160,12 @@ fn run(cli: &Cli, cfg: Config) -> Result<(), Box<dyn Error>> {
         )
     };
     let mut replay = cli.replay.as_deref().map(Replay::open).transpose()?;
+    if cli.json
+        && let Some(replay) = &replay
+    {
+        replay.configure(&mut cfg);
+    }
+    let proc_per_core = cfg.proc_per_core;
     let (host, gpu): (Box<dyn Host>, Box<dyn GpuSource>) = match replay.as_mut() {
         Some(replay) => replay.next_sources()?,
         None => (Box::new(RealHost::new()), Box::new(NvmlGpu::new())),
@@ -180,6 +191,7 @@ fn run(cli: &Cli, cfg: Config) -> Result<(), Box<dyn Error>> {
         &mut sampler,
         replay.as_mut(),
         theme.expect("TUI startup loads a theme"),
+        proc_per_core,
     );
     ratatui::restore();
     result
@@ -194,6 +206,16 @@ struct Replay {
 impl Replay {
     fn open(dir: &Path) -> io::Result<Self> {
         let meta = load_meta(dir)?;
+        if !meta.step_dt_ms.is_empty()
+            && (meta.step_dt_ms.len() != meta.steps as usize
+                || meta.step_dt_ms[0] != 0
+                || meta.step_dt_ms.iter().skip(1).any(|dt| *dt == 0))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid per-step timebase",
+            ));
+        }
         if meta.steps == 0 || !(100..=60_000).contains(&meta.dt_ms) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -205,6 +227,27 @@ impl Replay {
             meta,
             next_step: 0,
         })
+    }
+
+    fn dt_ms(&self) -> u64 {
+        self.meta
+            .step_dt_ms
+            .get(self.next_step as usize)
+            .copied()
+            .filter(|dt| *dt > 0)
+            .unwrap_or(self.meta.dt_ms)
+    }
+
+    fn configure(&self, cfg: &mut Config) {
+        let dt = self
+            .meta
+            .step_dt_ms
+            .iter()
+            .skip(1)
+            .copied()
+            .min()
+            .unwrap_or(self.meta.dt_ms);
+        cfg.engine_period_ms = cfg.engine_period_ms.min(dt);
     }
 
     fn next_sources(&mut self) -> io::Result<(Box<dyn Host>, Box<dyn GpuSource>)> {
@@ -222,8 +265,15 @@ impl Replay {
 
 fn advance_replay(sampler: &mut Sampler, replay: Option<&mut Replay>) -> io::Result<()> {
     if let Some(replay) = replay {
+        let wrapped = replay.next_step == 0;
+        let dt_ms = replay.dt_ms();
         let (host, gpu) = replay.next_sources()?;
-        sampler.set_sources(host, gpu);
+        if wrapped {
+            sampler.reset_sources(host, gpu);
+        } else {
+            sampler.set_sources(host, gpu);
+        }
+        sampler.set_fixed_dt(Some(dt_ms as f64 / 1000.0));
     }
     Ok(())
 }
@@ -231,20 +281,20 @@ fn advance_replay(sampler: &mut Sampler, replay: Option<&mut Replay>) -> io::Res
 fn record(dir: &Path, steps: u32, redact: bool, cfg: Config) -> Result<(), Box<dyn Error>> {
     prepare_record_dir(dir)?;
     let real = RealHost::new();
-    let meta = FixtureMeta {
+    let mut meta = FixtureMeta {
         steps,
         dt_ms: cfg.interval_ms,
         euid: real.euid(),
         page_size: real.page_size(),
         clock_ticks: real.clock_ticks(),
         redacted: redact,
+        step_dt_ms: Vec::new(),
     };
     let first_dir = step_dir(dir, 0);
     let host = RecordingHost::new(real, &first_dir, redact)?;
     let mut step_notes = host.notes();
     let gpu = RecordingGpu::new(NvmlGpu::new(), &first_dir, redact);
     let mut sampler = Sampler::new(Box::new(host), Box::new(gpu), cfg);
-    sampler.set_fixed_dt(Some(meta.dt_ms as f64 / 1000.0));
     let mut notes = BTreeSet::new();
     for step in 0..steps {
         if step > 0 {
@@ -255,7 +305,11 @@ fn record(dir: &Path, steps: u32, redact: bool, cfg: Config) -> Result<(), Box<d
             let gpu = RecordingGpu::new(NvmlGpu::new(), &dir, redact);
             sampler.set_sources(Box::new(host), Box::new(gpu));
         }
-        sampler.tick();
+        meta.step_dt_ms.push(
+            sampler
+                .record_tick()
+                .map_err(|err| io::Error::other(format!("recording failed: {err}")))?,
+        );
         notes.extend(
             step_notes
                 .lock()
@@ -264,7 +318,7 @@ fn record(dir: &Path, steps: u32, redact: bool, cfg: Config) -> Result<(), Box<d
                 .cloned(),
         );
     }
-    write_meta(dir, &meta)?;
+    write_meta(dir, &meta).map_err(|err| io::Error::other(format!("recording failed: {err}")))?;
     println!("recorded {steps} steps to {}", dir.display());
     if redact {
         println!(
@@ -277,10 +331,28 @@ fn record(dir: &Path, steps: u32, redact: bool, cfg: Config) -> Result<(), Box<d
     Ok(())
 }
 
+fn record_dir_metadata_is_safe(uid: u32, gid: u32, mode: u32, euid: u32, egid: u32) -> bool {
+    uid == euid && mode & 0o002 == 0 && (mode & 0o020 == 0 || gid == egid)
+}
+
 fn prepare_record_dir(dir: &Path) -> io::Result<()> {
-    match std::fs::read_dir(dir) {
-        Ok(mut entries) => {
-            if entries.next().transpose()?.is_some() {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if !meta.is_dir()
+                || !record_dir_metadata_is_safe(
+                    meta.uid(),
+                    meta.gid(),
+                    meta.mode(),
+                    unsafe { libc::geteuid() },
+                    unsafe { libc::getegid() },
+                )
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "record directory must be owned by you and not writable by other users",
+                ));
+            }
+            if std::fs::read_dir(dir)?.next().transpose()?.is_some() {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     format!("{} is not empty", dir.display()),
@@ -288,7 +360,10 @@ fn prepare_record_dir(dir: &Path) -> io::Result<()> {
             }
             Ok(())
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => std::fs::create_dir_all(dir),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir),
         Err(err) => Err(err),
     }
 }
@@ -298,8 +373,9 @@ fn tui(
     sampler: &mut Sampler,
     mut replay: Option<&mut Replay>,
     theme: Theme,
+    proc_per_core: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let mut app = App::new(theme);
+    let mut app = App::new(theme, proc_per_core);
     let mut tick_started = Instant::now();
     let mut snapshot = sampler.tick();
     loop {
@@ -410,7 +486,9 @@ mod tests {
 
     #[test]
     fn recording_refuses_existing_data() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
         prepare_record_dir(dir.path()).unwrap();
         let file = dir.path().join("keep");
         std::fs::write(&file, "untouched").unwrap();
@@ -431,6 +509,7 @@ mod tests {
             page_size: 4096,
             clock_ticks: 100,
             redacted: true,
+            step_dt_ms: Vec::new(),
         };
         write_meta(dir.path(), &meta).unwrap();
         for (step, hostname) in [(0, "fixture-first"), (1, "fixture-second")] {
@@ -463,6 +542,7 @@ mod tests {
             page_size: 4096,
             clock_ticks: 100,
             redacted: true,
+            step_dt_ms: Vec::new(),
         };
         write_meta(dir.path(), &meta).unwrap();
         assert!(Replay::open(dir.path()).is_err());
@@ -470,5 +550,132 @@ mod tests {
         meta.dt_ms = 0;
         write_meta(dir.path(), &meta).unwrap();
         assert!(Replay::open(dir.path()).is_err());
+    }
+
+    #[test]
+    fn process_cpu_flag_preserves_config_and_overrides_default() {
+        let default = Cli::try_parse_from(["gracetop"]).unwrap();
+        assert!(!default.configure(Config::default()).proc_per_core);
+        assert!(
+            default
+                .configure(Config {
+                    proc_per_core: true,
+                    ..Config::default()
+                })
+                .proc_per_core
+        );
+        let cli = Cli::try_parse_from(["gracetop", "--proc-per-core"]).unwrap();
+        assert!(cli.configure(Config::default()).proc_per_core);
+    }
+
+    #[test]
+    fn recording_requires_a_private_owned_directory() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("fresh");
+        prepare_record_dir(&fresh).unwrap();
+        assert_eq!(std::fs::metadata(&fresh).unwrap().mode() & 0o777, 0o700);
+        std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            prepare_record_dir(&fresh).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        symlink(dir.path(), dir.path().join("link")).unwrap();
+        assert!(prepare_record_dir(&dir.path().join("link")).is_err());
+    }
+
+    #[test]
+    fn recording_directory_permissions_distinguish_own_and_foreign_groups() {
+        for (uid, gid, mode, expected) in [
+            (1000, 1000, 0o775, true),
+            (1000, 1000, 0o770, true),
+            (1000, 1000, 0o777, false),
+            (1000, 2000, 0o770, false),
+            (1000, 2000, 0o755, true),
+            (2000, 1000, 0o700, false),
+        ] {
+            assert_eq!(
+                record_dir_metadata_is_safe(uid, gid, mode, 1000, 1000),
+                expected,
+                "uid={uid}, gid={gid}, mode={mode:o}",
+            );
+        }
+    }
+
+    fn counter_fixture(dir: &Path) {
+        let meta = FixtureMeta {
+            steps: 2,
+            dt_ms: 1000,
+            euid: 1000,
+            page_size: 4096,
+            clock_ticks: 100,
+            redacted: true,
+            step_dt_ms: vec![0, 1570],
+        };
+        write_meta(dir, &meta).unwrap();
+        for (step, tokens, swaps) in [(0, 0, 100), (1, 1570, 104)] {
+            let step = step_dir(dir, step);
+            std::fs::create_dir_all(step.join("root/proc")).unwrap();
+            std::fs::create_dir_all(step.join("http/8000")).unwrap();
+            std::fs::write(
+                step.join("root/proc/vmstat"),
+                format!("pswpin {swaps}\npswpout 0\npgmajfault 0\noom_kill 0\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                step.join("http/8000/metrics"),
+                format!("vllm:num_requests_running 1\nvllm:generation_tokens_total {tokens}\n"),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn replay_uses_measured_intervals_and_resets_collectors_on_wrap() {
+        let dir = tempfile::tempdir().unwrap();
+        counter_fixture(dir.path());
+        let mut replay = Replay::open(dir.path()).unwrap();
+        let mut cfg = Config::default();
+        replay.configure(&mut cfg);
+        let (host, gpu) = replay.next_sources().unwrap();
+        let mut sampler = Sampler::new(host, gpu, cfg);
+        sampler.tick();
+        advance_replay(&mut sampler, Some(&mut replay)).unwrap();
+        let second = sampler.tick();
+        assert!(
+            (second.memory.pressure.swap_in_bytes_per_s.get().unwrap() - 16384.0 / 1.57).abs()
+                < 0.001
+        );
+        advance_replay(&mut sampler, Some(&mut replay)).unwrap();
+        let first = sampler.tick();
+        assert_eq!(
+            first.memory.pressure.swap_in_bytes_per_s,
+            model::Val::na("warming up")
+        );
+        advance_replay(&mut sampler, Some(&mut replay)).unwrap();
+        assert_eq!(
+            sampler.tick().memory.pressure.swap_in_bytes_per_s,
+            second.memory.pressure.swap_in_bytes_per_s
+        );
+    }
+
+    #[test]
+    fn json_replay_engine_rates_ignore_playback_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        counter_fixture(dir.path());
+        for interval in [100, 1000, 5000] {
+            let cli =
+                Cli::try_parse_from(["gracetop", "--json", "--interval", &interval.to_string()])
+                    .unwrap();
+            let mut cfg = cli.configure(Config::default());
+            let mut replay = Replay::open(dir.path()).unwrap();
+            replay.configure(&mut cfg);
+            let (host, gpu) = replay.next_sources().unwrap();
+            let mut sampler = Sampler::new(host, gpu, cfg);
+            sampler.tick();
+            advance_replay(&mut sampler, Some(&mut replay)).unwrap();
+            let second = sampler.tick();
+            assert!((second.engines[0].gen_tokens_per_s.get().unwrap() - 1000.0).abs() < 0.001);
+        }
     }
 }

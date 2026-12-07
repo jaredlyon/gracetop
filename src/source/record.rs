@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -15,8 +15,9 @@ use crate::model::Smart;
 struct Redactor {
     names: Vec<(String, String)>,
     users: Vec<(String, String)>,
-    ips: BTreeMap<String, String>,
+    ips: BTreeMap<IpAddr, IpAddr>,
     macs: BTreeMap<String, String>,
+    uuids: BTreeMap<String, String>,
     notes: Arc<Mutex<BTreeSet<String>>>,
     initialized: bool,
 }
@@ -63,15 +64,10 @@ impl Redactor {
                 let Some(_) = fields.next() else {
                     continue;
                 };
-                let names = fields.collect::<Vec<_>>();
-                if names
-                    .iter()
-                    .any(|n| matches!(*n, "localhost" | "ip6-localhost"))
-                {
-                    continue;
-                }
-                for name in names {
-                    if !self.names.iter().any(|(old, _)| old == name) {
+                for name in fields {
+                    if !matches!(name, "localhost" | "ip6-localhost")
+                        && !self.names.iter().any(|(old, _)| old == name)
+                    {
                         index += 1;
                         self.names.push((name.into(), format!("host-{index}")));
                     }
@@ -83,7 +79,7 @@ impl Redactor {
         if let Ok(passwd) = inner.read("/etc/passwd") {
             for line in passwd.lines() {
                 let mut fields = line.split(':');
-                let Some(name) = fields.next().filter(|name| name.len() >= 3) else {
+                let Some(name) = fields.next().filter(|name| !name.is_empty()) else {
                     continue;
                 };
                 let Some(uid) = fields.nth(1).and_then(|uid| uid.parse::<u32>().ok()) else {
@@ -104,9 +100,18 @@ impl Redactor {
         let mut named = String::with_capacity(text.len());
         let mut rest = text.as_str();
         while !rest.is_empty() {
-            if let Some((name, replacement)) =
-                self.names.iter().find(|(name, _)| rest.starts_with(name))
-            {
+            if let Some((name, replacement)) = self.names.iter().find(|(name, _)| {
+                rest.starts_with(name)
+                    && text[..text.len() - rest.len()]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|ch| {
+                            !ch.is_alphanumeric() && !matches!(ch, '_' | '-' | '.' | ':')
+                        })
+                    && rest[name.len()..].chars().next().is_none_or(|ch| {
+                        !ch.is_alphanumeric() && !matches!(ch, '_' | '-' | '.' | ':' | '=' | '{')
+                    })
+            }) {
                 named.push_str(replacement);
                 rest = &rest[name.len()..];
                 self.note("hostname");
@@ -121,6 +126,21 @@ impl Redactor {
         let bytes = text.as_bytes();
         let mut pos = 0;
         while pos < bytes.len() {
+            if text[pos..].starts_with("GPU-")
+                && pos + 40 <= bytes.len()
+                && (0..36).all(|index| {
+                    let byte = bytes[pos + 4 + index];
+                    if matches!(index, 8 | 13 | 18 | 23) {
+                        byte == b'-'
+                    } else {
+                        byte.is_ascii_hexdigit()
+                    }
+                })
+            {
+                output.push_str(&self.uuid(&text[pos..pos + 40]));
+                pos += 40;
+                continue;
+            }
             if pos + 17 <= bytes.len()
                 && (pos == 0 || !bytes[pos - 1].is_ascii_hexdigit())
                 && (pos + 17 == bytes.len() || !bytes[pos + 17].is_ascii_hexdigit())
@@ -155,13 +175,23 @@ impl Redactor {
                     && !ip.is_loopback()
                     && !ip.is_unspecified()
                 {
-                    let next = self.ips.len() + 1;
-                    let replacement = self
-                        .ips
-                        .entry(ip.to_string())
-                        .or_insert_with(|| format!("192.0.2.{next}"));
-                    output.push_str(replacement);
-                    self.note("IPv4 addresses");
+                    output.push_str(&self.ip(IpAddr::V4(ip)).to_string());
+                    pos = end;
+                    continue;
+                }
+            }
+            if (bytes[pos].is_ascii_hexdigit() || bytes[pos] == b':')
+                && (pos == 0
+                    || !(bytes[pos - 1].is_ascii_alphanumeric()
+                        || matches!(bytes[pos - 1], b'_' | b':' | b'.')))
+            {
+                let end = bytes[pos..]
+                    .iter()
+                    .position(|byte| !byte.is_ascii_hexdigit() && !matches!(*byte, b':' | b'.'))
+                    .map_or(bytes.len(), |offset| pos + offset);
+                let end = pos + text[pos..end].trim_end_matches('.').len();
+                if let Ok(ip) = text[pos..end].parse::<Ipv6Addr>() {
+                    output.push_str(&self.ip(IpAddr::V6(ip)).to_string());
                     pos = end;
                     continue;
                 }
@@ -175,13 +205,19 @@ impl Redactor {
         }
         let mut redacted = String::with_capacity(output.len());
         let bytes = output.as_bytes();
-        let is_name = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+        let is_name = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '-');
         let mut pos = 0;
         while pos < bytes.len() {
-            if (pos == 0 || !is_name(bytes[pos - 1]))
+            if output[..pos]
+                .chars()
+                .next_back()
+                .is_none_or(|ch| !is_name(ch))
                 && let Some((name, replacement)) = self.users.iter().find(|(name, _)| {
                     output[pos..].starts_with(name)
-                        && (pos + name.len() == bytes.len() || !is_name(bytes[pos + name.len()]))
+                        && output[pos + name.len()..]
+                            .chars()
+                            .next()
+                            .is_none_or(|ch| !is_name(ch))
                 })
             {
                 redacted.push_str(replacement);
@@ -196,20 +232,164 @@ impl Redactor {
         redacted
     }
 
-    fn path(&self, path: &str) -> String {
-        let mut output = String::with_capacity(path.len());
-        for (index, component) in path.split('/').enumerate() {
-            if index != 0 {
-                output.push('/');
-            }
-            if let Some((_, replacement)) = self.users.iter().find(|(name, _)| name == component) {
-                output.push_str(replacement);
-                self.note("user names");
+    fn path(&mut self, path: &str) -> String {
+        self.text(path)
+    }
+
+    fn ip(&mut self, ip: IpAddr) -> IpAddr {
+        if ip.is_loopback() || ip.is_unspecified() {
+            return ip;
+        }
+        let next = self.ips.len() + 1;
+        let replacement = *self.ips.entry(ip).or_insert_with(|| {
+            if ip.is_ipv4() {
+                IpAddr::V4(Ipv4Addr::from(0xc0000200_u32.wrapping_add(next as u32)))
             } else {
-                output.push_str(component);
+                IpAddr::V6(Ipv6Addr::from((0x20010db8_u128 << 96) | next as u128))
+            }
+        });
+        self.note(if ip.is_ipv4() {
+            "IPv4 addresses"
+        } else {
+            "IPv6 addresses"
+        });
+        replacement
+    }
+
+    fn uuid(&mut self, uuid: &str) -> String {
+        let next = self.uuids.len();
+        let replacement = self
+            .uuids
+            .entry(uuid.to_ascii_lowercase())
+            .or_insert_with(|| format!("GPU-00000000-0000-0000-0000-{next:012}"))
+            .clone();
+        self.note("GPU UUIDs");
+        replacement
+    }
+
+    fn socket_address(&mut self, encoded: &str) -> Option<String> {
+        if !encoded.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let ip = match encoded.len() {
+            8 => IpAddr::V4(Ipv4Addr::from(
+                u32::from_str_radix(encoded, 16).ok()?.to_le_bytes(),
+            )),
+            32 => {
+                let mut bytes = [0; 16];
+                for (word, chunk) in encoded.as_bytes().as_chunks::<8>().0.iter().enumerate() {
+                    bytes[word * 4..word * 4 + 4].copy_from_slice(
+                        &u32::from_str_radix(std::str::from_utf8(chunk).ok()?, 16)
+                            .ok()?
+                            .to_le_bytes(),
+                    );
+                }
+                IpAddr::V6(Ipv6Addr::from(bytes))
+            }
+            _ => return None,
+        };
+        Some(match self.ip(ip) {
+            IpAddr::V4(ip) => format!("{:08X}", u32::from_le_bytes(ip.octets())),
+            IpAddr::V6(ip) => ip
+                .octets()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| format!("{:08X}", u32::from_le_bytes(*chunk)))
+                .collect::<String>(),
+        })
+    }
+
+    fn sockets(&mut self, text: &str) -> String {
+        let mut output = String::with_capacity(text.len());
+        for line in text.split_inclusive('\n') {
+            let mut index = 0;
+            for token in line.split_inclusive(char::is_whitespace) {
+                let field = token.trim_end_matches(char::is_whitespace);
+                if field.is_empty() {
+                    output.push_str(token);
+                    continue;
+                }
+                if matches!(index, 1 | 2)
+                    && let Some((address, port)) = field.split_once(':')
+                    && let Some(address) = self.socket_address(address)
+                {
+                    output.push_str(&address);
+                    output.push(':');
+                    output.push_str(port);
+                    output.push_str(&token[field.len()..]);
+                } else {
+                    output.push_str(token);
+                }
+                index += 1;
             }
         }
         output
+    }
+
+    fn cgroups(&self, text: &str) -> String {
+        let mut output = String::with_capacity(text.len());
+        for line in text.split_inclusive('\n') {
+            let content = line.strip_suffix('\n').unwrap_or(line);
+            let Some((at, _)) = content.match_indices(':').nth(1) else {
+                continue;
+            };
+            let (prefix, path) = content.split_at(at + 1);
+            let container = [
+                ("docker-", ".scope"),
+                ("/docker/", ""),
+                ("cri-containerd-", ".scope"),
+                ("/libpod-", ""),
+            ]
+            .into_iter()
+            .find_map(|(marker, suffix)| {
+                path.match_indices(marker).find_map(|(at, _)| {
+                    if !marker.starts_with('/') && at > 0 && path.as_bytes()[at - 1] != b'/' {
+                        return None;
+                    }
+                    let tail = &path[at + marker.len()..];
+                    let id = tail.get(..64)?;
+                    let rest = tail[64..].strip_prefix(suffix)?;
+                    (id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        && (rest.is_empty() || rest.starts_with('/')))
+                    .then_some(&path[at..at + marker.len() + 64 + suffix.len()])
+                })
+            });
+            output.push_str(prefix);
+            output.push('/');
+            output.push_str(container.unwrap_or("").trim_start_matches('/'));
+            if line.ends_with('\n') {
+                output.push('\n');
+            }
+        }
+        if output != text {
+            self.note("cgroup paths");
+        }
+        output
+    }
+
+    fn http(&mut self, path: &str, text: &str) -> io::Result<String> {
+        if !matches!(path, "/system_stats" | "/queue") {
+            return Ok(self.text(text));
+        }
+        let value: serde_json::Value = serde_json::from_str(text)?;
+        let mut recorded = serde_json::Map::new();
+        if path == "/system_stats" {
+            if value.get("system").is_some() {
+                recorded.insert("system".into(), serde_json::json!({}));
+            }
+        } else {
+            for key in ["queue_running", "queue_pending"] {
+                if let Some(queue) = value.get(key).and_then(serde_json::Value::as_array) {
+                    recorded.insert(
+                        key.into(),
+                        serde_json::Value::Array(vec![serde_json::Value::Null; queue.len()]),
+                    );
+                }
+            }
+        }
+        self.note("ComfyUI arguments and prompts");
+        Ok(serde_json::to_string(&recorded)?)
     }
 
     fn file(&mut self, path: &str, text: &str) -> String {
@@ -217,17 +397,27 @@ impl Redactor {
             .split('/')
             .filter(|p| !p.is_empty() && *p != ".")
             .collect::<Vec<_>>();
+        if parts.len() == 3
+            && parts[0] == "proc"
+            && parts[1].bytes().all(|b| b.is_ascii_digit())
+            && parts[2] == "cgroup"
+        {
+            return self.cgroups(text);
+        }
         let text = if parts.len() == 3
             && parts[0] == "proc"
             && parts[1].bytes().all(|b| b.is_ascii_digit())
             && parts[2] == "cmdline"
         {
             let argv0 = text.split('\0').next().unwrap_or("");
-            let basename = argv0.rsplit('/').next().unwrap_or("");
-            if text != basename {
+            let executable = argv0.split(char::is_whitespace).next().unwrap_or("");
+            let basename = executable.rsplit('/').next().unwrap_or("");
+            if !text[executable.len()..].trim_matches('\0').is_empty() {
                 self.note("process arguments");
             }
             basename.to_owned()
+        } else if parts == ["proc", "net", "tcp"] || parts == ["proc", "net", "tcp6"] {
+            return self.sockets(text);
         } else if parts == ["etc", "passwd"] {
             let mut output = String::new();
             for line in text.lines() {
@@ -288,9 +478,8 @@ impl Redactor {
     fn gpu(&mut self, raw: &mut GpuRaw) {
         if let Ok(devices) = &mut raw.devices {
             for device in devices {
-                if device.uuid.is_some() {
-                    device.uuid = Some(format!("GPU-00000000-0000-0000-0000-{:012}", device.index));
-                    self.note("GPU UUIDs");
+                if let Some(uuid) = &mut device.uuid {
+                    *uuid = self.uuid(uuid);
                 }
                 device.name = self.text(&device.name);
                 if let Err(reason) = &mut device.processes {
@@ -324,6 +513,7 @@ pub struct RecordingHost<H: Host> {
     redact: bool,
     state: Rc<RefCell<Redactor>>,
     maps: RefCell<Maps>,
+    error: RefCell<Option<io::Error>>,
 }
 
 impl<H: Host> RecordingHost<H> {
@@ -340,6 +530,7 @@ impl<H: Host> RecordingHost<H> {
             redact,
             state,
             maps: RefCell::new(Maps::default()),
+            error: RefCell::new(None),
         })
     }
 
@@ -357,7 +548,7 @@ impl<H: Host> RecordingHost<H> {
 
     fn path(&self, path: &str) -> String {
         if self.redact {
-            self.state.borrow().path(path)
+            self.state.borrow_mut().path(path)
         } else {
             path.into()
         }
@@ -377,11 +568,24 @@ impl<H: Host> RecordingHost<H> {
         write_json(&self.dir.join(name), map)
     }
 
+    fn persist(&self, result: io::Result<()>) -> io::Result<()> {
+        if let Err(error) = &result {
+            let mut saved = self.error.borrow_mut();
+            if saved.is_none() {
+                *saved = Some(io::Error::new(error.kind(), error.to_string()));
+            }
+        }
+        result
+    }
+
     fn record_error(&self, key: &str, kind: io::ErrorKind) -> io::Result<()> {
-        self.remove_success(key)?;
-        let mut maps = self.maps.borrow_mut();
-        maps.errors.insert(key.into(), error_name(kind).into());
-        self.write_map("errors.json", &maps.errors)
+        let result = (|| {
+            self.remove_success(key)?;
+            let mut maps = self.maps.borrow_mut();
+            maps.errors.insert(key.into(), error_name(kind).into());
+            self.write_map("errors.json", &maps.errors)
+        })();
+        self.persist(result)
     }
 
     fn capture<T>(
@@ -392,10 +596,10 @@ impl<H: Host> RecordingHost<H> {
     ) -> io::Result<T> {
         match result {
             Ok(value) => {
-                persist(&value)?;
+                self.persist(persist(&value))?;
                 let mut maps = self.maps.borrow_mut();
                 if maps.errors.remove(key).is_some() {
-                    self.write_map("errors.json", &maps.errors)?;
+                    self.persist(self.write_map("errors.json", &maps.errors))?;
                 }
                 Ok(value)
             }
@@ -437,13 +641,20 @@ impl<H: Host> RecordingHost<H> {
             }
         };
         if let Some(file) = file {
-            match std::fs::remove_file(file) {
-                Ok(()) => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::IsADirectory
-                    ) => {}
+            let mut checked = self.dir.clone();
+            for component in file.strip_prefix(&self.dir).unwrap().components() {
+                match std::fs::symlink_metadata(&checked) {
+                    Ok(metadata) if metadata.is_dir() => {}
+                    Ok(_) => return Err(io::ErrorKind::PermissionDenied.into()),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Err(error) => return Err(error),
+                }
+                checked.push(component);
+            }
+            match std::fs::symlink_metadata(&file) {
+                Ok(metadata) if metadata.is_file() => std::fs::remove_file(file)?,
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
         }
@@ -470,10 +681,12 @@ impl<H: Host> RecordingHost<H> {
         result: io::Result<String>,
     ) -> io::Result<String> {
         self.capture(key, result, |value| {
-            write_bytes(
-                &stored_path(base, &self.path(path))?,
-                self.text(value).as_bytes(),
-            )
+            let recorded = if self.redact && key.starts_with("http:") {
+                self.state.borrow_mut().http(path, value)?
+            } else {
+                self.text(value)
+            };
+            write_bytes(&stored_path(base, &self.path(path))?, recorded.as_bytes())
         })
     }
 }
@@ -506,7 +719,24 @@ impl<H: Host> Host for RecordingHost<H> {
     }
     fn read_link(&self, path: &str) -> io::Result<String> {
         self.allowed(path)?;
-        self.capture(path, self.inner.read_link(path), |value| {
+        let result = self.inner.read_link(path);
+        let parts: Vec<_> = path
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .collect();
+        if self.redact
+            && parts.len() == 4
+            && parts[0] == "proc"
+            && parts[2] == "fd"
+            && parts[1].bytes().all(|byte| byte.is_ascii_digit())
+            && result
+                .as_ref()
+                .is_ok_and(|value| !value.starts_with("socket:["))
+        {
+            self.record_error(path, io::ErrorKind::NotFound)?;
+            return result;
+        }
+        self.capture(path, result, |value| {
             let mut maps = self.maps.borrow_mut();
             maps.links.insert(path.into(), self.text(value));
             self.write_map("links.json", &maps.links)
@@ -574,6 +804,9 @@ impl<H: Host> Host for RecordingHost<H> {
     fn clock_ticks(&self) -> u64 {
         self.inner.clock_ticks()
     }
+    fn take_error(&self) -> Option<io::Error> {
+        self.error.borrow_mut().take()
+    }
 }
 
 pub struct RecordingGpu<G: GpuSource> {
@@ -581,6 +814,7 @@ pub struct RecordingGpu<G: GpuSource> {
     dir: PathBuf,
     redact: bool,
     state: Rc<RefCell<Redactor>>,
+    error: Option<io::Error>,
 }
 
 impl<G: GpuSource> RecordingGpu<G> {
@@ -590,21 +824,27 @@ impl<G: GpuSource> RecordingGpu<G> {
             dir: step_dir.into(),
             redact,
             state: shared_redactor(step_dir, false),
+            error: None,
         }
     }
 }
 
 impl<G: GpuSource> GpuSource for RecordingGpu<G> {
     fn sample(&mut self) -> GpuRaw {
-        let mut raw = self.inner.sample();
+        let raw = self.inner.sample();
         let mut recorded = raw.clone();
         if self.redact {
             self.state.borrow_mut().gpu(&mut recorded);
         }
-        if let Err(error) = write_json(&self.dir.join("nvml.json"), &recorded) {
-            raw.devices = Err(format!("recording NVML failed: {error}"));
+        if let Err(error) = write_json(&self.dir.join("nvml.json"), &recorded)
+            && self.error.is_none()
+        {
+            self.error = Some(error);
         }
         raw
+    }
+    fn take_error(&mut self) -> Option<io::Error> {
+        self.error.take()
     }
 }
 
@@ -619,7 +859,7 @@ mod tests {
         fn read(&self, path: &str) -> io::Result<String> {
             match path {
                 "/proc/sys/kernel/hostname" => Ok("private-node\n".into()),
-                "/etc/hosts" => Ok("127.0.0.1 localhost\n10.1.2.3 private-node peer alias\n127.0.1.1 loop-alias\n".into()),
+                "/etc/hosts" => Ok("127.0.0.1 localhost\n10.1.2.3 private-node peer alias\n127.0.1.1 loop-alias\n127.0.0.1 localhost private-local\n::1 ip6-localhost private-v6\n".into()),
                 "/proc/12/cmdline" => Ok("/opt/bin/python\0secret.py\0--token=secret\0".into()),
                 "/etc/passwd" => Ok("root:x:0:0:Administrator:/root:/bin/bash\nbin:x:2:2:bin:/bin:/usr/sbin/nologin\nsys:x:3:3:sys:/dev:/usr/sbin/nologin\nnobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\nab:x:1002:1002:Short:/home/ab:/bin/sh\nalice:x:1001:1001:Alice:/home/alice:/bin/bash\n".into()),
                 "/proc/meminfo" => Ok("MemTotal: 42 kB\n".into()),
@@ -643,6 +883,9 @@ mod tests {
             if path == "/sys/class/net/eth0/device/driver" {
                 return Ok("/sys/bus/pci/drivers/mlx5_core".into());
             }
+            if path == "/proc/12/fd/3" {
+                return Ok("/home/alice/private-model/x.bin".into());
+            }
             Ok("socket:[55]".into())
         }
         fn statvfs(&self, mount: &str) -> io::Result<FsStat> {
@@ -655,6 +898,14 @@ mod tests {
             })
         }
         fn http_get(&self, _port: u16, path: &str, _timeout: Duration) -> io::Result<String> {
+            if path == "/system_stats" {
+                return Ok(
+                    r#"{"system":{"argv":["main.py","--api-key","private-api-key"]}}"#.into(),
+                );
+            }
+            if path == "/queue" {
+                return Ok(r#"{"queue_running":[[1,"private-prompt"]],"queue_pending":[[2,"private-prompt"],[3,"private-prompt"]]}"#.into());
+            }
             if path == "/refused" {
                 return Err(io::ErrorKind::ConnectionRefused.into());
             }
@@ -710,6 +961,7 @@ mod tests {
             page_size: 4096,
             clock_ticks: 100,
             redacted: false,
+            step_dt_ms: Vec::new(),
         }
     }
     #[test]
@@ -806,7 +1058,7 @@ mod tests {
         assert_eq!(fixture.read("/proc/12/cmdline").unwrap(), "python");
         assert_eq!(
             fixture.read("/etc/passwd").unwrap(),
-            "root:x:0:0:::/bin/bash\nbin:x:2:2:::/usr/sbin/nologin\nsys:x:3:3:::/usr/sbin/nologin\nnobody:x:65534:65534:::/usr/sbin/nologin\nab:x:1002:1002:::/bin/sh\nuser1001:x:1001:1001:::/bin/bash\n"
+            "root:x:0:0:::/bin/bash\nbin:x:2:2:::/usr/sbin/nologin\nsys:x:3:3:::/usr/sbin/nologin\nnobody:x:65534:65534:::/usr/sbin/nologin\nuser1002:x:1002:1002:::/bin/sh\nuser1001:x:1001:1001:::/bin/bash\n"
         );
         assert!(
             fixture
@@ -843,10 +1095,7 @@ mod tests {
         host.http_get(8000, "/users", Duration::ZERO).unwrap();
         host.docker_get("/containers/json").unwrap();
         let fixture = FixtureHost::open(&step, &meta()).unwrap();
-        assert_eq!(
-            fixture.read("/proc/13/cmdline").unwrap(),
-            "sshd: user1001@notty"
-        );
+        assert_eq!(fixture.read("/proc/13/cmdline").unwrap(), "sshd:");
         assert_eq!(
             fixture.read("/users").unwrap(),
             "/home/user1001/x alicex alice-test alice_test alice2 root"
@@ -952,7 +1201,7 @@ mod tests {
         );
         assert_eq!(
             host.text("bin sys daemon man nobody ab"),
-            "bin sys daemon man nobody ab"
+            "bin sys daemon man nobody user1002"
         );
         assert_eq!(
             host.path("/sys/alice-data/alice/file"),
@@ -1001,6 +1250,7 @@ mod tests {
                     uuid: Some("real-private-uuid".into()),
                     memory_total_bytes: None,
                     memory_used_bytes: None,
+                    memory_error: None,
                     util_gpu_pct: None,
                     sm_clock_mhz: None,
                     sm_clock_max_mhz: None,
@@ -1027,8 +1277,365 @@ mod tests {
         let devices = FixtureGpu::open(&step).sample().devices.unwrap();
         assert_eq!(
             devices[0].uuid.as_deref(),
-            Some("GPU-00000000-0000-0000-0000-000000000003")
+            Some("GPU-00000000-0000-0000-0000-000000000000")
         );
         assert!(host.notes().lock().unwrap().contains("GPU UUIDs"));
+    }
+
+    #[test]
+    fn cgroup_paths_redact_private_units_and_preserve_container_ids() {
+        let mut redactor = Redactor::default();
+        let path = "/proc/42/cgroup";
+        assert_eq!(redactor.file(path, "0::/\n"), "0::/\n");
+        assert!(!redactor.notes.lock().unwrap().contains("cgroup paths"));
+        assert_eq!(
+            redactor.file(
+                path,
+                "0::/lxc.payload.cs275/user.slice/private.service\n\
+                 0::/user.slice/user-1000.slice/user@1000.service/app.slice/waffle-feed.service\n\
+                 5:cpu,cpuacct:/private-project/private.service\n"
+            ),
+            "0::/\n0::/\n5:cpu,cpuacct:/\n"
+        );
+        assert!(redactor.notes.lock().unwrap().contains("cgroup paths"));
+        let id = "ab".repeat(32);
+        for component in [
+            format!("docker-{id}.scope"),
+            format!("docker/{id}"),
+            format!("cri-containerd-{id}.scope"),
+            format!("libpod-{id}"),
+        ] {
+            let recorded = redactor.file(
+                path,
+                &format!("0::/private.slice/{component}/private.service\n"),
+            );
+            assert_eq!(recorded, format!("0::/{component}\n"));
+            assert!(recorded.contains(&component));
+        }
+        for component in [
+            format!("docker-{id}a.scope"),
+            format!("docker-{id}.scope-private"),
+            "docker-not-an-id.scope".into(),
+        ] {
+            assert_eq!(
+                redactor.file(path, &format!("0::/private.slice/{component}")),
+                "0::/"
+            );
+        }
+    }
+
+    #[test]
+    fn socket_tables_redact_both_address_families_without_changing_discovery_fields() {
+        let mut redactor = Redactor::default();
+        for (path, local, remote, width) in [
+            ("/proc/net/tcp", "0302010A", "0403020A", 8),
+            (
+                "/proc/net/tcp6",
+                "B80D0120000000000000000034120000",
+                "B80D0120000000000000000078560000",
+                32,
+            ),
+        ] {
+            let row = format!(
+                "  0: {local}:1F40 {remote}:C001 0A 00000000:00000000 00:00000000 00000000 1000 0 555\n"
+            );
+            let recorded = redactor.file(path, &row);
+            let fields: Vec<_> = recorded.split_whitespace().collect();
+            assert!(!recorded.contains(local));
+            assert!(!recorded.contains(remote));
+            assert_eq!(fields[1].split_once(':').unwrap().1, "1F40");
+            assert_eq!(fields[2].split_once(':').unwrap().1, "C001");
+            assert_eq!(fields[1].split_once(':').unwrap().0.len(), width);
+            let decode = |field: &str| {
+                field
+                    .split_once(':')
+                    .unwrap()
+                    .0
+                    .as_bytes()
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .flat_map(|word| {
+                        u32::from_str_radix(std::str::from_utf8(word).unwrap(), 16)
+                            .unwrap()
+                            .to_le_bytes()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            for (field, original) in [(fields[1], local), (fields[2], remote)] {
+                let decoded = decode(field);
+                let original = decode(&format!("{original}:0000"));
+                assert_ne!(decoded, original);
+                if width == 8 {
+                    assert_eq!(&decoded[..3], &[192, 0, 2]);
+                } else {
+                    assert_eq!(&decoded[..4], &[0x20, 0x01, 0x0d, 0xb8]);
+                }
+            }
+            assert_eq!(fields[3], "0A");
+            assert_eq!(fields[9], "555");
+            assert_eq!(redactor.file(path, &row), recorded);
+        }
+    }
+
+    #[test]
+    fn textual_ipv6_redacts_files_and_http_without_eating_ports_or_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let step = dir.path().join("t0");
+        let host = RecordingHost::new(Fake, &step, true).unwrap();
+        let private = "2001:db8:abcd::1234";
+        let expanded = "2001:0db8:abcd:0000:0000:0000:0000:1234";
+        let body = format!("{private} {expanded} [{private}]:8000 ::1 :: 1:2:3 42");
+        host.body(
+            &step.join("http/8000"),
+            "/ipv6",
+            "http:8000/ipv6",
+            Ok(body.clone()),
+        )
+        .unwrap();
+        host.capture("/ipv6", Ok(body.clone()), |value| {
+            write_bytes(
+                &step.join("root/ipv6"),
+                host.state.borrow_mut().file("/ipv6", value).as_bytes(),
+            )
+        })
+        .unwrap();
+        let fixture = FixtureHost::open(&step, &meta()).unwrap();
+        let recorded = fixture.read("/ipv6").unwrap();
+        assert_eq!(
+            fixture.http_get(8000, "/ipv6", Duration::ZERO).unwrap(),
+            recorded
+        );
+        assert!(!recorded.contains(private));
+        assert!(!recorded.contains(expanded));
+        let fields: Vec<_> = recorded.split_whitespace().collect();
+        assert_eq!(fields[0], fields[1]);
+        assert_eq!(fields[2], format!("[{}]:8000", fields[0]));
+        assert!(recorded.ends_with(" ::1 :: 1:2:3 42"));
+    }
+
+    #[test]
+    fn private_path_identities_match_content_filenames_and_all_map_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let step = dir.path().join("t0");
+        let host = RecordingHost::new(Fake, &step, true).unwrap();
+        for private in ["private-node", "10.3.4.5", "aa:bb:cc:dd:ee:ff"] {
+            let mount = format!("/mnt/{private}");
+            let recorded = host.text(&mount);
+            assert_ne!(recorded, mount);
+            host.statvfs(&mount).unwrap();
+            host.list(&mount).unwrap();
+            host.read_link(&format!("{mount}/link")).unwrap();
+            host.read(&format!("{mount}/missing")).unwrap_err();
+            host.capture(&format!("{mount}/mounts"), Ok(mount.clone()), |value| {
+                write_bytes(
+                    &stored_path(&step.join("root"), &host.path(&format!("{mount}/mounts")))?,
+                    host.text(value).as_bytes(),
+                )
+            })
+            .unwrap();
+            let fixture = FixtureHost::open(&step, &meta()).unwrap();
+            assert_eq!(fixture.statvfs(&recorded).unwrap().total_bytes, 100);
+            assert_eq!(fixture.list(&recorded).unwrap(), ["1", "12"]);
+            assert_eq!(
+                fixture.read_link(&format!("{recorded}/link")).unwrap(),
+                "socket:[55]"
+            );
+            assert_eq!(
+                fixture
+                    .read(&format!("{recorded}/missing"))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::NotFound
+            );
+            assert_eq!(
+                fixture.read(&format!("{recorded}/mounts")).unwrap(),
+                recorded
+            );
+            for map in ["statvfs.json", "lists.json", "links.json", "errors.json"] {
+                assert!(
+                    !std::fs::read_to_string(step.join(map))
+                        .unwrap()
+                        .contains(private)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hostname_aliases_do_not_corrupt_metric_identifiers() {
+        let mut redactor = Redactor::default();
+        redactor.names.push(("llm".into(), "gracetop-host".into()));
+        assert_eq!(
+            redactor.text("vllm:num_requests_running{host=\"llm\",llm=\"engine\"} 8.0\nllm:counter 42\nllm{host=\"llm\"} 9\n"),
+            "vllm:num_requests_running{host=\"gracetop-host\",llm=\"engine\"} 8.0\nllm:counter 42\nllm{host=\"gracetop-host\"} 9\n"
+        );
+    }
+
+    #[test]
+    fn localhost_aliases_are_redacted_individually() {
+        let mut redactor = Redactor::default();
+        redactor.initialize(&Fake);
+        assert_eq!(
+            redactor.text("localhost private-local ip6-localhost private-v6"),
+            "localhost host-4 ip6-localhost host-5"
+        );
+    }
+
+    #[test]
+    fn gpu_uuid_uses_the_same_mapping_in_http_and_nvml() {
+        let dir = tempfile::tempdir().unwrap();
+        let step = dir.path().join("t0");
+        let host = RecordingHost::new(Fake, &step, true).unwrap();
+        let uuid = "GPU-11111111-2222-3333-4444-555555555555";
+        host.body(
+            &step.join("http/8000"),
+            "/metrics",
+            "http:8000/metrics",
+            Ok(format!(
+                "vllm:num_requests_running{{gpu_uuid=\"{uuid}\"}} 1"
+            )),
+        )
+        .unwrap();
+        let mut raw = FakeGpu.sample();
+        raw.devices.as_mut().unwrap()[0].uuid = Some(uuid.into());
+        host.state.borrow_mut().gpu(&mut raw);
+        let replacement = raw.devices.unwrap()[0].uuid.clone().unwrap();
+        let fixture = FixtureHost::open(&step, &meta()).unwrap();
+        let body = fixture.http_get(8000, "/metrics", Duration::ZERO).unwrap();
+        assert!(!body.contains(uuid));
+        assert!(body.contains(&replacement));
+    }
+
+    #[test]
+    fn short_human_names_are_redacted_only_at_word_boundaries() {
+        let mut redactor = Redactor::default();
+        redactor.initialize(&Fake);
+        redactor.users.push(("q".into(), "user1004".into()));
+        assert_eq!(
+            redactor.text("/home/ab ab abc ab_test qab q /sys /bin nobody"),
+            "/home/user1002 user1002 abc ab_test qab user1004 /sys /bin nobody"
+        );
+    }
+
+    #[test]
+    fn rewritten_process_titles_drop_arguments_and_notes_ignore_terminating_nuls() {
+        let mut redactor = Redactor::default();
+        assert_eq!(redactor.file("/proc/12/cmdline", "/usr/bin/app\0"), "app");
+        assert!(!redactor.notes.lock().unwrap().contains("process arguments"));
+        assert_eq!(
+            redactor.file("/proc/12/cmdline", "/usr/bin/app --token=s3cret\0"),
+            "app"
+        );
+        assert!(redactor.notes.lock().unwrap().contains("process arguments"));
+    }
+
+    #[test]
+    fn non_socket_process_links_do_not_disclose_open_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let step = dir.path().join("t0");
+        let host = RecordingHost::new(Fake, &step, true).unwrap();
+        host.read_link("/proc/12/fd/3").unwrap();
+        host.read_link("/proc/12/fd/4").unwrap();
+        let fixture = FixtureHost::open(&step, &meta()).unwrap();
+        assert_eq!(
+            fixture.read_link("/proc/12/fd/3").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(fixture.read_link("/proc/12/fd/4").unwrap(), "socket:[55]");
+        assert!(
+            !std::fs::read_to_string(step.join("links.json"))
+                .unwrap()
+                .contains("private-model")
+        );
+    }
+
+    #[test]
+    fn comfy_recording_keeps_counts_but_not_arguments_or_prompts() {
+        let dir = tempfile::tempdir().unwrap();
+        let step = dir.path().join("t0");
+        let host = RecordingHost::new(Fake, &step, true).unwrap();
+        host.http_get(8188, "/system_stats", Duration::ZERO)
+            .unwrap();
+        host.http_get(8188, "/queue", Duration::ZERO).unwrap();
+        let fixture = FixtureHost::open(&step, &meta()).unwrap();
+        let system: serde_json::Value = serde_json::from_str(
+            &fixture
+                .http_get(8188, "/system_stats", Duration::ZERO)
+                .unwrap(),
+        )
+        .unwrap();
+        let queue: serde_json::Value =
+            serde_json::from_str(&fixture.http_get(8188, "/queue", Duration::ZERO).unwrap())
+                .unwrap();
+        assert_eq!(system, serde_json::json!({"system": {}}));
+        assert_eq!(
+            queue,
+            serde_json::json!({"queue_running": [null], "queue_pending": [null, null]})
+        );
+        assert!(
+            !std::fs::read_to_string(step.join("http/8188/system_stats"))
+                .unwrap()
+                .contains("private-api-key")
+        );
+        assert!(
+            !std::fs::read_to_string(step.join("http/8188/queue"))
+                .unwrap()
+                .contains("private-prompt")
+        );
+    }
+
+    #[test]
+    fn persistence_failures_are_latched_until_taken_on_both_recorders() {
+        let dir = tempfile::tempdir().unwrap();
+        let step = dir.path().join("t0");
+        let host = RecordingHost::new(Fake, &step, false).unwrap();
+        std::fs::write(step.join("root"), b"not a directory").unwrap();
+        assert!(host.read("/proc/meminfo").is_err());
+        assert!(host.take_error().is_some());
+        assert!(host.take_error().is_none());
+        assert!(host.read("/missing").is_err());
+        assert!(host.take_error().is_some());
+        assert!(host.take_error().is_none());
+        std::fs::create_dir(step.join("nvml.json")).unwrap();
+        let mut gpu = RecordingGpu::new(FakeGpu, &step, false);
+        gpu.sample();
+        assert!(gpu.take_error().is_some());
+        assert!(gpu.take_error().is_none());
+    }
+
+    #[test]
+    fn source_failures_do_not_report_successful_error_recording_as_a_write_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = RecordingHost::new(Fake, &dir.path().join("t0"), false).unwrap();
+        assert_eq!(
+            host.read("/proc/1/smaps").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(host.take_error().is_none());
+    }
+
+    #[test]
+    fn remove_success_refuses_symlinked_parents_and_leaves_symlink_leaves() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let step = dir.path().join("t0");
+        let host = RecordingHost::new(Fake, &step, false).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("victim"), b"keep").unwrap();
+        std::fs::create_dir(step.join("root")).unwrap();
+        symlink(outside.path(), step.join("root/proc")).unwrap();
+        assert!(host.remove_success("/proc/victim").is_err());
+        assert_eq!(
+            std::fs::read(outside.path().join("victim")).unwrap(),
+            b"keep"
+        );
+        symlink(outside.path().join("victim"), step.join("root/leaf")).unwrap();
+        host.remove_success("/leaf").unwrap();
+        assert!(
+            std::fs::symlink_metadata(step.join("root/leaf"))
+                .unwrap()
+                .is_symlink()
+        );
     }
 }

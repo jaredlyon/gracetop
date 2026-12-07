@@ -28,6 +28,7 @@ pub struct Sampler {
     last_tick: Option<Instant>,
     fixed_dt: Option<f64>,
     last_unix_ms: Option<u64>,
+    last_dt_ms: Option<u64>,
 }
 
 impl Sampler {
@@ -49,12 +50,27 @@ impl Sampler {
             last_tick: None,
             fixed_dt: None,
             last_unix_ms: None,
+            last_dt_ms: None,
         }
     }
 
     pub fn set_sources(&mut self, host: Box<dyn Host>, gpu: Box<dyn GpuSource>) {
         self.host = host;
         self.gpu = gpu;
+    }
+
+    pub fn reset_sources(&mut self, host: Box<dyn Host>, gpu: Box<dyn GpuSource>) {
+        *self = Self::new(host, gpu, self.cfg.clone());
+    }
+
+    pub fn last_dt_ms(&self) -> Option<u64> {
+        self.last_dt_ms
+    }
+
+    pub fn check_recording_errors(&mut self) -> Option<std::io::Error> {
+        let host = self.host.take_error();
+        let gpu = self.gpu.take_error();
+        host.or(gpu)
     }
 
     pub fn set_fixed_dt(&mut self, dt_secs: Option<f64>) {
@@ -70,11 +86,28 @@ impl Sampler {
     }
 
     pub fn tick(&mut self) -> Snapshot {
-        let now = Instant::now();
-        let dt_secs = self.fixed_dt.or_else(|| {
-            self.last_tick
-                .map(|last| now.duration_since(last).as_secs_f64())
+        self.tick_at(Instant::now())
+    }
+
+    pub fn record_tick(&mut self) -> std::io::Result<u64> {
+        self.record_tick_at(Instant::now())
+    }
+
+    fn record_tick_at(&mut self, now: Instant) -> std::io::Result<u64> {
+        self.set_fixed_dt(None);
+        self.tick_at(now);
+        if let Some(err) = self.check_recording_errors() {
+            return Err(err);
+        }
+        Ok(self.last_dt_ms().unwrap_or(0))
+    }
+
+    fn tick_at(&mut self, now: Instant) -> Snapshot {
+        let dt_secs = self.last_tick.map(|last| {
+            self.fixed_dt
+                .unwrap_or_else(|| now.duration_since(last).as_secs_f64())
         });
+        self.last_dt_ms = dt_secs.map(|dt| (dt * 1000.0).round() as u64);
         self.last_tick = Some(now);
         let wall_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -83,7 +116,7 @@ impl Sampler {
             .min(u64::MAX as u128) as u64;
         // Replay advances a virtual clock by the fixture's dt so period-gated collectors behave as recorded.
         let taken_unix_ms = match (self.fixed_dt, self.last_unix_ms) {
-            (Some(dt), Some(last)) => last.saturating_add((dt * 1000.0) as u64),
+            (Some(dt), Some(last)) => last.saturating_add((dt * 1000.0).round() as u64),
             _ => wall_ms,
         };
         self.last_unix_ms = Some(taken_unix_ms);
@@ -217,11 +250,20 @@ fn push_history(h: &mut History, s: &Snapshot) {
             );
         }
     }
-    h.engine_gen_tps
-        .retain(|port, _| s.engines.iter().any(|engine| engine.port == *port));
+    h.engine_gen_tps.retain(|(port, kind), _| {
+        s.engines
+            .iter()
+            .any(|engine| engine.port == *port && engine.kind == *kind)
+    });
     for engine in &s.engines {
         if let Some(tps) = engine.gen_tokens_per_s.get() {
-            History::push(h.engine_gen_tps.entry(engine.port).or_default(), h.cap, tps);
+            History::push(
+                h.engine_gen_tps
+                    .entry((engine.port, engine.kind.clone()))
+                    .or_default(),
+                h.cap,
+                tps,
+            );
         }
     }
 }
@@ -327,6 +369,7 @@ mod tests {
                     uuid: None,
                     memory_total_bytes: None,
                     memory_used_bytes: None,
+                    memory_error: None,
                     util_gpu_pct: Some(96),
                     sm_clock_mhz: Some(2500),
                     sm_clock_max_mhz: Some(3000),
@@ -452,7 +495,7 @@ mod tests {
             (&h.mem_cache_frac, 0.15),
             (&h.mem_free_frac, 0.1),
             (&h.core_busy[&0], 0.75),
-            (&h.engine_gen_tps[&8000], 30.0),
+            (&h.engine_gen_tps[&(8000, "vllm".into())], 30.0),
         ] {
             assert_eq!(series.iter().copied().collect::<Vec<_>>(), [expected; 2]);
         }
@@ -482,7 +525,10 @@ mod tests {
             [1.5]
         );
         assert_eq!(
-            h.engine_gen_tps[&8000].iter().copied().collect::<Vec<_>>(),
+            h.engine_gen_tps[&(8000, "vllm".into())]
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
             [30.0]
         );
 
@@ -505,7 +551,10 @@ mod tests {
         push_history(&mut h, &s);
         assert_eq!(h.core_busy.keys().copied().collect::<Vec<_>>(), [9]);
         assert_eq!(h.proc_cpu.keys().copied().collect::<Vec<_>>(), [(123, 8)]);
-        assert_eq!(h.engine_gen_tps.keys().copied().collect::<Vec<_>>(), [9000]);
+        assert_eq!(
+            h.engine_gen_tps.keys().cloned().collect::<Vec<_>>(),
+            [(9000, "vllm".into())]
+        );
         s.cpu.cores.clear();
         s.processes.clear();
         s.engines.clear();
@@ -573,5 +622,196 @@ mod tests {
         push_rate(&mut history, 2, [Some(0.0)].into_iter());
         push_rate(&mut history, 2, [Some(12.0)].into_iter());
         assert_eq!(history.into_iter().collect::<Vec<_>>(), [0.0, 12.0]);
+    }
+
+    #[test]
+    fn replay_first_tick_has_no_elapsed_stuck_clock_time() {
+        struct StuckGpu;
+        impl GpuSource for StuckGpu {
+            fn sample(&mut self) -> GpuRaw {
+                let mut raw = SampleGpu.sample();
+                let device = &mut raw.devices.as_mut().unwrap()[0];
+                device.sm_clock_mhz = Some(100);
+                device.throttle_reasons = Some(0);
+                raw
+            }
+        }
+        let mut sampler = Sampler::new(
+            host(0, 100, 8_388_608),
+            Box::new(StuckGpu),
+            Config::default(),
+        );
+        sampler.set_fixed_dt(Some(30.0));
+        let first = sampler.tick();
+        assert_eq!(sampler.last_dt_ms(), None);
+        assert!(
+            !first
+                .alerts
+                .iter()
+                .any(|alert| alert.message.contains("clock low"))
+        );
+        let second = sampler.tick();
+        assert_eq!(sampler.last_dt_ms(), Some(30_000));
+        assert!(
+            second
+                .alerts
+                .iter()
+                .any(|alert| alert.message.contains("clock low") && alert.message.contains("30s"))
+        );
+    }
+
+    #[test]
+    fn replay_rounds_milliseconds_and_reprobes_engines() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta: crate::source::fixture::FixtureMeta = serde_json::from_str(
+            r#"{"steps":2,"dt_ms":1001,"euid":1,"page_size":4096,"clock_ticks":100,"redacted":true}"#
+        ).unwrap();
+        for (step, tokens) in [(0, 0), (1, 1001)] {
+            let base = dir.path().join(format!("t{step}/http/8000"));
+            std::fs::create_dir_all(&base).unwrap();
+            std::fs::write(
+                base.join("metrics"),
+                format!("vllm:generation_tokens_total {tokens}\n"),
+            )
+            .unwrap();
+        }
+        let fixture = |step| {
+            Box::new(
+                crate::source::fixture::FixtureHost::open(
+                    &dir.path().join(format!("t{step}")),
+                    &meta,
+                )
+                .unwrap(),
+            ) as Box<dyn Host>
+        };
+        let mut sampler = Sampler::new(
+            fixture(0),
+            Box::new(SampleGpu),
+            Config {
+                engine_period_ms: 1001,
+                ..Config::default()
+            },
+        );
+        sampler.set_fixed_dt(Some(1.001));
+        let first = sampler.tick();
+        sampler.set_sources(fixture(1), Box::new(SampleGpu));
+        let second = sampler.tick();
+        assert_eq!(second.taken_unix_ms - first.taken_unix_ms, 1001);
+        assert!((second.engines[0].gen_tokens_per_s.get().unwrap() - 1000.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn measured_tick_interval_includes_collection_delay() {
+        use crate::source::fixture::{FixtureHost, FixtureMeta, step_dir, write_meta};
+        use crate::source::record::RecordingHost;
+        let dir = tempfile::tempdir().unwrap();
+        let first_host = RecordingHost::new(
+            SampleHost {
+                swap_in: 100,
+                busy: 100,
+                available_kib: 8_388_608,
+            },
+            &step_dir(dir.path(), 0),
+            false,
+        )
+        .unwrap();
+        let mut sampler =
+            Sampler::new(Box::new(first_host), Box::new(SampleGpu), Config::default());
+        let start = Instant::now();
+        assert_eq!(sampler.record_tick_at(start).unwrap(), 0);
+        let second_host = RecordingHost::new(
+            SampleHost {
+                swap_in: 104,
+                busy: 150,
+                available_kib: 8_388_608,
+            },
+            &step_dir(dir.path(), 1),
+            false,
+        )
+        .unwrap();
+        sampler.set_sources(Box::new(second_host), Box::new(SampleGpu));
+        sampler.set_fixed_dt(Some(1.0));
+        assert_eq!(
+            sampler
+                .record_tick_at(start + Duration::from_millis(1570))
+                .unwrap(),
+            1570
+        );
+        let meta = FixtureMeta {
+            steps: 2,
+            dt_ms: 1000,
+            euid: 1000,
+            page_size: 4096,
+            clock_ticks: 100,
+            redacted: false,
+            step_dt_ms: vec![0, sampler.last_dt_ms().unwrap()],
+        };
+        write_meta(dir.path(), &meta).unwrap();
+        let fixture = |step| {
+            Box::new(FixtureHost::open(&step_dir(dir.path(), step), &meta).unwrap())
+                as Box<dyn Host>
+        };
+        let mut replay = Sampler::new(fixture(0), Box::new(SampleGpu), Config::default());
+        replay.tick();
+        replay.set_fixed_dt(Some(meta.step_dt_ms[1] as f64 / 1000.0));
+        replay.set_sources(fixture(1), Box::new(SampleGpu));
+        assert!(
+            (replay
+                .tick()
+                .memory
+                .pressure
+                .swap_in_bytes_per_s
+                .get()
+                .unwrap()
+                - 16384.0 / 1.57)
+                .abs()
+                < 0.001
+        );
+    }
+
+    #[test]
+    fn replacing_engine_kind_does_not_inherit_its_graph() {
+        let mut s = history_snapshot();
+        let mut h = History::new(10);
+        push_history(&mut h, &s);
+        s.engines[0].kind = "llama.cpp".into();
+        s.engines[0].gen_tokens_per_s = Val::Ok(7.0);
+        push_history(&mut h, &s);
+        assert!(!h.engine_gen_tps.contains_key(&(8000, "vllm".into())));
+        assert_eq!(
+            h.engine_gen_tps[&(8000, "llama.cpp".into())]
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            [7.0]
+        );
+    }
+
+    #[test]
+    fn recording_write_failures_reach_the_caller_for_both_sources() {
+        use crate::source::record::{RecordingGpu, RecordingHost};
+        for gpu_failure in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let host = RecordingHost::new(
+                SampleHost {
+                    swap_in: 0,
+                    busy: 100,
+                    available_kib: 8_388_608,
+                },
+                dir.path(),
+                false,
+            )
+            .unwrap();
+            let blocked = if gpu_failure {
+                "nvml.json"
+            } else {
+                "root/proc/meminfo"
+            };
+            std::fs::create_dir_all(dir.path().join(blocked)).unwrap();
+            let gpu = RecordingGpu::new(SampleGpu, dir.path(), false);
+            let mut sampler = Sampler::new(Box::new(host), Box::new(gpu), Config::default());
+            assert!(sampler.record_tick().is_err());
+            assert!(sampler.check_recording_errors().is_none());
+        }
     }
 }

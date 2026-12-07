@@ -48,7 +48,7 @@ impl ProcCollector {
                         let mut fields = line.split(':');
                         let name = fields.next()?;
                         fields.next()?;
-                        Some((fields.next()?.parse().ok()?, name.to_owned()))
+                        Some((fields.next()?.parse().ok()?, sanitize(name)))
                     })
                     .collect();
             }
@@ -127,7 +127,7 @@ impl ProcCollector {
             let raw_cmd = host
                 .read(&format!("/proc/{pid}/cmdline"))
                 .unwrap_or_default();
-            let cmd = raw_cmd.replace('\0', " ").trim().to_owned();
+            let cmd = sanitize(&raw_cmd.replace('\0', " ")).trim().to_owned();
             let container = host
                 .read(&format!("/proc/{pid}/cgroup"))
                 .ok()
@@ -205,11 +205,9 @@ impl ProcCollector {
                         .filter_map(|item| {
                             Some((
                                 item.get("Id")?.as_str()?.to_owned(),
-                                item.get("Names")?
-                                    .get(0)?
-                                    .as_str()?
-                                    .trim_start_matches('/')
-                                    .to_owned(),
+                                sanitize(
+                                    item.get("Names")?.get(0)?.as_str()?.trim_start_matches('/'),
+                                ),
                             ))
                         })
                         .collect();
@@ -256,7 +254,7 @@ fn parse_stat(text: &str) -> Option<Stat> {
     let system: u64 = fields.next()?.parse().ok()?;
     let start = fields.nth(6)?.parse().ok()?;
     Some(Stat {
-        name: text.get(open + 1..close)?.to_owned(),
+        name: sanitize(text.get(open + 1..close)?),
         ticks: user.saturating_add(system),
         start,
     })
@@ -294,6 +292,12 @@ fn engine_tag(text: &str) -> Option<&'static str> {
     ]
     .into_iter()
     .find_map(|(names, kind)| names.iter().any(|name| text.contains(name)).then_some(kind))
+}
+
+pub(super) fn sanitize(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
 }
 
 #[cfg(test)]
@@ -509,5 +513,38 @@ mod tests {
         );
         assert_eq!(third[0].engine.as_deref(), Some("vllm"));
         assert_eq!(host.docker_calls.get(), 2);
+    }
+
+    #[test]
+    fn process_display_strings_replace_control_characters() {
+        let cfg = Config::default();
+        let id = "ab".repeat(32);
+        let mut host = Fake::default();
+        host.files.insert(
+            "/proc/42/stat".into(),
+            stat(777, 50).replace("a (nested) name)", "a\t\n\u{1b}"),
+        );
+        host.files
+            .insert("/proc/42/status".into(), "Uid: 1000\nVmRSS: 1 kB\n".into());
+        host.files
+            .insert("/proc/42/cmdline".into(), "python\0a\t\n\u{1b}\0".into());
+        host.files
+            .insert("/proc/42/cgroup".into(), format!("0::/docker/{id}"));
+        host.docker = Some(format!(r#"[{{"Id":"{id}","Names":["/vllm\n\u001b\t"]}}]"#));
+        let (rows, _) = ProcCollector::new().sample(
+            &host,
+            &Ctx {
+                now_unix_ms: 0,
+                dt_secs: None,
+                cfg: &cfg,
+            },
+            &GpuAlloc::default(),
+        );
+        assert_eq!(rows[0].name, "a???");
+        assert_eq!(rows[0].cmd, "python a???");
+        assert_eq!(
+            rows[0].container.as_ref().unwrap().name.as_deref(),
+            Some("vllm???")
+        );
     }
 }
