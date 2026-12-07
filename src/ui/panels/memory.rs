@@ -1,0 +1,558 @@
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::text::{Line, Span};
+
+use crate::model::{Alert, History, Level, Memory, Val};
+use crate::ui::draw::{self, TabPos};
+use crate::ui::format::{bytes, val};
+use crate::ui::theme::{BoxKind, Grad, Seg, Theme};
+
+use super::{box_level, compact_bytes, draw_alert_tabs, local_time, throughput};
+
+pub fn memory_height(compact: bool) -> u16 {
+    if compact { 6 } else { 8 }
+}
+
+fn ledger_widths(m: &Memory, width: u16) -> [u16; 7] {
+    let l = &m.ledger;
+    let weights = [
+        u128::from(l.gpu_bytes.get().unwrap_or(0)),
+        u128::from(l.apps_bytes),
+        u128::from(l.shm_bytes),
+        u128::from(l.kernel_bytes),
+        u128::from(l.cache_bytes),
+        u128::from(l.unaccounted_bytes.max(0) as u64),
+        u128::from(l.free_bytes),
+    ];
+    // Scale overlapping positive terms, but retain the signed residual in the headroom row.
+    let total: u128 = weights.iter().sum();
+    if total == 0 {
+        return [0; 7];
+    }
+    let scaled = weights.map(|v| v * u128::from(width));
+    let mut widths = scaled.map(|v| (v / total) as u16);
+    let mut order = [0, 1, 2, 3, 4, 5, 6];
+    order.sort_by_key(|&i| std::cmp::Reverse(scaled[i] % total));
+    let left = width - widths.iter().sum::<u16>();
+    for &i in order.iter().take(usize::from(left)) {
+        widths[i] += 1;
+    }
+    widths
+}
+
+fn headroom(m: &Memory, width: u16, t: &Theme) -> Line<'static> {
+    let l = &m.ledger;
+    let unaccounted_style =
+        if u128::from(l.unaccounted_bytes.unsigned_abs()) * 20 > u128::from(m.total_bytes) {
+            t.level(Level::Warn)
+        } else {
+            t.seg(Seg::Unaccounted)
+        };
+    let mut spans = vec![
+        Span::styled(
+            format!("{}shm {} ", Seg::Shm.fill(), compact_bytes(l.shm_bytes)),
+            t.seg(Seg::Shm),
+        ),
+        Span::styled(
+            format!(
+                "{}kernel {} ",
+                Seg::Kernel.fill(),
+                compact_bytes(l.kernel_bytes)
+            ),
+            t.seg(Seg::Kernel),
+        ),
+        Span::styled(
+            format!(
+                "{}unaccounted {}{}",
+                Seg::Unaccounted.fill(),
+                if l.unaccounted_bytes < 0 { "-" } else { "" },
+                compact_bytes(l.unaccounted_bytes.unsigned_abs()),
+            ),
+            unaccounted_style,
+        ),
+        Span::styled(
+            format!(
+                " · available {}",
+                val(&m.available_bytes, |b| compact_bytes(*b))
+            ),
+            t.main(),
+        ),
+    ];
+    let oom = match m.pressure.oom_kills_since_start {
+        Val::Ok(n) if n > 0 => format!(" · OOM kills {n}"),
+        _ => String::new(),
+    };
+    let coverage = match &l.gpu_bytes {
+        Val::Unavailable(reason) => format!("GPU n/a ({reason})"),
+        Val::Ok(_) if l.gpu_coverage.complete => format!(
+            "NVML {}/{} ✓",
+            l.gpu_coverage.visible_procs, l.gpu_coverage.total_procs,
+        ),
+        Val::Ok(_) => format!(
+            "partial: {}",
+            l.gpu_coverage.note.as_deref().unwrap_or("coverage unknown"),
+        ),
+    };
+    let optional = [
+        format!(
+            " · big blocks {} (≥{})",
+            val(&m.large_free_bytes, |b| compact_bytes(*b)),
+            compact_bytes(m.large_block_bytes),
+        ),
+        format!(
+            " · low {}",
+            val(&m.lowest_available, |low| format!(
+                "{}@{}",
+                compact_bytes(low.bytes),
+                local_time(low.at_unix_ms)
+                    .chars()
+                    .take(5)
+                    .collect::<String>(),
+            )),
+        ),
+        format!(
+            " · swap {}/{}",
+            compact_bytes(m.swap_used_bytes),
+            compact_bytes(m.swap_total_bytes),
+        ),
+        format!(" · {coverage}"),
+    ];
+    let mut used = spans.iter().map(Span::width).sum::<usize>() + Line::raw(&oom).width();
+    let mut kept = 0;
+    for text in &optional {
+        let extra = Line::raw(text.as_str()).width();
+        if used + extra > usize::from(width) {
+            break;
+        }
+        used += extra;
+        kept += 1;
+    }
+    for text in optional.iter().take(kept.min(3)) {
+        spans.push(Span::styled(text.clone(), t.main()));
+    }
+    if !oom.is_empty() {
+        spans.push(Span::styled(oom, t.level(Level::Crit)));
+    }
+    if kept == 4 {
+        spans.push(Span::styled(optional[3].clone(), t.main()));
+    }
+    Line::from(spans)
+}
+
+pub fn memory(f: &mut Frame, area: Rect, m: &Memory, h: &History, alerts: &[&Alert], t: &Theme) {
+    if area.width < 3 || area.height < 2 {
+        return;
+    }
+    let level = box_level(m.level, alerts);
+    let border = draw::btop_box("mem", BoxKind::Mem, level, t);
+    let inner = border.inner(area);
+    f.render_widget(border, area);
+    draw_alert_tabs(f, area, alerts, t);
+
+    let total = Line::styled(format!("{} unified", bytes(m.total_bytes)), t.title());
+    let total_width = total.width() + 2;
+    // Keep a blank border column between tabs; draw::tab itself only clips to the box.
+    if total_width + 9 <= usize::from(area.width) {
+        let total_start = usize::from(area.width) - 2 - total_width;
+        draw::tab(
+            f.buffer_mut(),
+            area,
+            true,
+            TabPos::Right(0),
+            total,
+            t.outline(BoxKind::Mem, level),
+        );
+        let psi = format!(
+            "PSI some {}% full {}%",
+            val(&m.pressure.some_avg10, |v| format!("{v:.1}")),
+            val(&m.pressure.full_avg10, |v| format!("{v:.1}")),
+        );
+        let pressure = format!(
+            "{psi} · swap ▲{} ▼{}",
+            throughput(&m.pressure.swap_in_bytes_per_s),
+            throughput(&m.pressure.swap_out_bytes_per_s),
+        );
+        for text in [pressure, psi] {
+            let content = Line::styled(text, t.main());
+            let tab_width = content.width() + 2;
+            let start = usize::from(area.width).saturating_sub(tab_width) / 2;
+            if start >= 8 && start + tab_width < total_start {
+                draw::tab(
+                    f.buffer_mut(),
+                    area,
+                    true,
+                    TabPos::Center,
+                    content,
+                    t.outline(BoxKind::Mem, level),
+                );
+                break;
+            }
+        }
+    }
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    // Reserve the final inner row before allocating any graph space.
+    let headroom_row = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
+    f.render_widget(headroom(m, inner.width, t), headroom_row);
+    if inner.height < 2 {
+        return;
+    }
+    let bar = Seg::ALL
+        .into_iter()
+        .zip(ledger_widths(m, inner.width))
+        .map(|(seg, n)| Span::styled(seg.fill().to_string().repeat(usize::from(n)), t.seg(seg)))
+        .collect::<Vec<_>>();
+    f.render_widget(Line::from(bar), Rect::new(inner.x, inner.y, inner.width, 1));
+    if inner.height < 3 {
+        return;
+    }
+
+    let l = &m.ledger;
+    let graph_height = (inner.height - 3).min(3);
+    let cells = [
+        (
+            if l.gpu_coverage.complete {
+                "GPU"
+            } else {
+                "GPU*"
+            },
+            l.gpu_bytes.get(),
+            Seg::Gpu,
+            &h.mem_gpu_frac,
+            Grad::Cpu,
+        ),
+        (
+            "apps",
+            Some(l.apps_bytes),
+            Seg::Apps,
+            &h.mem_apps_frac,
+            Grad::Available,
+        ),
+        (
+            "cache",
+            Some(l.cache_bytes),
+            Seg::Cache,
+            &h.mem_cache_frac,
+            Grad::Cached,
+        ),
+        (
+            "free",
+            Some(l.free_bytes),
+            Seg::Free,
+            &h.mem_free_frac,
+            Grad::Free,
+        ),
+    ];
+    for (i, (label, value, seg, history, gradient)) in cells.into_iter().enumerate() {
+        let start = (u32::from(area.width) * i as u32 / 4) as u16;
+        let end = (u32::from(area.width) * (i as u32 + 1) / 4) as u16;
+        let row = Rect::new(area.x + start, inner.y + 1, end - start, 1);
+        let value = value.map_or_else(
+            || "n/a".into(),
+            |b| {
+                let pct = if m.total_bytes == 0 {
+                    0.0
+                } else {
+                    b as f64 / m.total_bytes as f64 * 100.0
+                };
+                let budget = usize::from(row.width).saturating_sub(Line::raw(label).width() + 5);
+                let full = format!("{} {pct:.0}%", bytes(b));
+                if full.len() <= budget {
+                    return full;
+                }
+                let compact = compact_bytes(b);
+                let with_pct = format!("{compact} {pct:.0}%");
+                if with_pct.len() <= budget {
+                    with_pct
+                } else {
+                    compact
+                }
+            },
+        );
+        draw::divider(
+            f.buffer_mut(),
+            row,
+            label,
+            &value,
+            t.seg(seg),
+            t.outline(BoxKind::Mem, level),
+            (
+                if i == 0 { '├' } else { '─' },
+                if i == 3 { '┤' } else { '─' },
+            ),
+            t,
+        );
+        if graph_height == 0 || row.width < 3 {
+            continue;
+        }
+        let graph = Rect::new(row.x + 1, row.y + 1, row.width - 2, graph_height);
+        if graph_height == 1 {
+            draw::mini_graph(f.buffer_mut(), graph, history, gradient, t);
+        } else {
+            draw::graph(f.buffer_mut(), graph, history, gradient, false, t);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+    use ratatui::style::Modifier;
+
+    use super::*;
+    use crate::model::{GpuCoverage, Ledger, LowWater, MemPressure};
+
+    fn sample() -> Memory {
+        Memory {
+            total_bytes: 128 << 30,
+            ledger: Ledger {
+                gpu_bytes: Val::Ok(64 << 30),
+                gpu_coverage: GpuCoverage {
+                    visible_procs: 1,
+                    total_procs: 1,
+                    complete: true,
+                    note: None,
+                },
+                apps_bytes: 16 << 30,
+                shm_bytes: 2 << 30,
+                kernel_bytes: 2 << 30,
+                cache_bytes: 16 << 30,
+                unaccounted_bytes: 4 << 30,
+                free_bytes: 24 << 30,
+            },
+            available_bytes: Val::Ok(40 << 30),
+            large_free_bytes: Val::Ok(16 << 30),
+            large_block_bytes: 4 << 20,
+            lowest_available: Val::Ok(LowWater {
+                bytes: 32 << 30,
+                at_unix_ms: 0,
+            }),
+            swap_total_bytes: 16 << 30,
+            swap_used_bytes: 0,
+            pressure: MemPressure {
+                some_avg10: Val::Ok(0.1),
+                full_avg10: Val::Ok(0.0),
+                swap_in_bytes_per_s: Val::Ok(0.0),
+                swap_out_bytes_per_s: Val::Ok(0.0),
+                major_faults_per_s: Val::Ok(0.0),
+                oom_kills_since_start: Val::Ok(0),
+            },
+            level: Level::Ok,
+        }
+    }
+
+    fn render(width: u16, height: u16, m: &Memory, alerts: &[&Alert]) -> Buffer {
+        let mut h = History::default();
+        for series in [
+            &mut h.mem_gpu_frac,
+            &mut h.mem_apps_frac,
+            &mut h.mem_cache_frac,
+            &mut h.mem_free_frac,
+        ] {
+            series.extend([1.0; 128]);
+        }
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|f| memory(f, f.area(), m, &h, alerts, &Theme::off()))
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn row(buffer: &Buffer, y: u16) -> String {
+        (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect()
+    }
+
+    #[test]
+    fn ledger_fills_the_inner_width_with_distinct_uncolored_glyphs() {
+        for width in [80, 200] {
+            let buffer = render(width, 8, &sample(), &[]);
+            let bar: String = (1..width - 1).map(|x| buffer[(x, 1)].symbol()).collect();
+            assert_eq!(bar.chars().count(), usize::from(width - 2));
+            assert!(
+                bar.chars()
+                    .all(|c| Seg::ALL.iter().any(|seg| c == seg.fill()))
+            );
+            for seg in Seg::ALL {
+                assert!(bar.contains(seg.fill()), "missing {}", seg.label());
+            }
+        }
+    }
+
+    #[test]
+    fn ledger_rounding_preserves_overlap_and_unknown_gpu() {
+        let mut m = sample();
+        for width in 0..100 {
+            assert_eq!(ledger_widths(&m, width).iter().sum::<u16>(), width);
+        }
+        m.ledger.unaccounted_bytes = -(8 << 30);
+        m.ledger.gpu_bytes = Val::na("query failed");
+        assert_eq!(ledger_widths(&m, 78)[0], 0);
+        assert_eq!(ledger_widths(&m, 78)[5], 0);
+        assert_eq!(ledger_widths(&m, 78).iter().sum::<u16>(), 78);
+        let line = headroom(&m, 78, &Theme::off());
+        assert!(line.to_string().contains("?unaccounted -8.0G"));
+        assert!(
+            line.spans
+                .iter()
+                .find(|span| span.content.contains("unaccounted"))
+                .unwrap()
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
+    }
+
+    #[test]
+    fn divider_and_graphs_have_four_named_cells() {
+        let buffer = render(200, 8, &sample(), &[]);
+        let divider = row(&buffer, 2);
+        assert_eq!(buffer[(0, 2)].symbol(), "├");
+        assert_eq!(buffer[(199, 2)].symbol(), "┤");
+        for label in ["GPU", "apps", "cache", "free"] {
+            assert!(divider.contains(label));
+        }
+        for x in [1, 51, 101, 151] {
+            for y in 3..6 {
+                assert!(
+                    buffer[(x, y)]
+                        .symbol()
+                        .chars()
+                        .any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_divider_retains_a_value_in_every_cell() {
+        for width in [80, 64] {
+            let buffer = render(width, 8, &sample(), &[]);
+            for (i, (label, value)) in [
+                ("GPU", "64.0"),
+                ("apps", "16.0G"),
+                ("cache", "16.0G"),
+                ("free", "24.0G"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let start = width * i as u16 / 4;
+                let end = width * (i as u16 + 1) / 4;
+                let cell: String = (start..end).map(|x| buffer[(x, 2)].symbol()).collect();
+                assert!(cell.contains(label), "{width} cols: missing {label}");
+                assert!(cell.contains(value), "{width} cols: {label} lost its value");
+                if width == 64 {
+                    assert!(!cell.contains('%'));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn headroom_survives_compact_and_short_layouts() {
+        for width in [80, 200] {
+            for height in [4, 5, 6, 8] {
+                let buffer = render(width, height, &sample(), &[]);
+                let last = row(&buffer, height - 2);
+                for required in ["shm", "kernel", "unaccounted", "available"] {
+                    assert!(
+                        last.contains(required),
+                        "{width}x{height}: missing {required}"
+                    );
+                }
+                if height == 6 {
+                    assert!(
+                        row(&buffer, 3)
+                            .chars()
+                            .any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
+                    );
+                }
+            }
+        }
+        let mut m = sample();
+        m.pressure.oom_kills_since_start = Val::Ok(2);
+        let short = headroom(&m, 78, &Theme::off()).to_string();
+        assert!(short.contains("OOM kills 2"));
+        assert!(!short.contains("big blocks"));
+        let wide = headroom(&m, 300, &Theme::off()).to_string();
+        for optional in ["big blocks", "≥4M", "low", "swap", "NVML 1/1"] {
+            assert!(wide.contains(optional));
+        }
+    }
+
+    #[test]
+    fn partial_and_unavailable_gpu_are_not_reported_as_zero() {
+        let mut m = sample();
+        m.ledger.gpu_coverage.complete = false;
+        m.ledger.gpu_coverage.note = Some("one unknown allocation".into());
+        assert!(row(&render(200, 8, &m, &[]), 2).contains("GPU*"));
+        assert!(
+            headroom(&m, 300, &Theme::off())
+                .to_string()
+                .contains("partial: one unknown allocation")
+        );
+        m.ledger.gpu_bytes = Val::na("NVML missing");
+        assert!(row(&render(200, 8, &m, &[]), 2).contains("n/a"));
+        assert!(
+            headroom(&m, 300, &Theme::off())
+                .to_string()
+                .contains("GPU n/a (NVML missing)")
+        );
+    }
+
+    #[test]
+    fn alert_uses_the_bottom_border_and_pressure_uses_top_tabs() {
+        let alert = Alert {
+            level: Level::Warn,
+            source: "memory".into(),
+            message: "memory low".into(),
+        };
+        let buffer = render(200, 8, &sample(), &[&alert]);
+        assert!(row(&buffer, 7).contains("warn memory low"));
+        let top = row(&buffer, 0);
+        for text in [
+            "mem",
+            "128 GiB unified",
+            "PSI some 0.1% full 0.0%",
+            "swap ▲",
+        ] {
+            assert!(top.contains(text));
+        }
+        assert!(row(&render(80, 8, &sample(), &[]), 0).contains("mem"));
+    }
+
+    #[test]
+    fn tiny_and_offset_areas_stay_inside_the_panel() {
+        let m = sample();
+        assert_eq!(memory_height(false), 8);
+        assert_eq!(memory_height(true), 6);
+        let mut terminal = Terminal::new(TestBackend::new(30, 12)).unwrap();
+        for area in [
+            Rect::new(0, 0, 0, 0),
+            Rect::new(3, 2, 10, 3),
+            Rect::new(3, 2, 20, 8),
+        ] {
+            terminal
+                .draw(|f| {
+                    f.buffer_mut()
+                        .set_string(0, 0, "untouched", ratatui::style::Style::default());
+                    memory(f, area, &m, &History::default(), &[], &Theme::off());
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            assert!(row(buffer, 0).starts_with("untouched"));
+            for y in 1..12 {
+                for x in 0..30 {
+                    if x < area.x || x >= area.right() || y < area.y || y >= area.bottom() {
+                        assert_eq!(buffer[(x, y)].symbol(), " ");
+                    }
+                }
+            }
+        }
+    }
+}

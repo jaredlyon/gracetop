@@ -15,7 +15,7 @@ github-attestations-phase = "announce"
 github-release = "announce"
 pr-run-mode = "skip"
 cache-builds = false
-include = ["target/gracetop.1"]
+include = ["target/gracetop.1", "THEMES-NOTICE", "LICENSES"]
 github-build-setup = "../build-setup.yml"
 
 [dist.github-custom-runners]
