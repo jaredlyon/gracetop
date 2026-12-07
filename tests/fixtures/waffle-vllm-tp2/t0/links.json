@@ -1,0 +1,10 @@
+{
+  "/sys/class/hwmon/hwmon3/device": "../../nvme0",
+  "/sys/class/net/enP2p1s0f0np0/device/driver": "../../../../bus/pci/drivers/mlx5_core",
+  "/sys/class/net/enP2p1s0f1np1/device/driver": "../../../../bus/pci/drivers/mlx5_core",
+  "/sys/class/net/enP7s7/device": "../../../0007:01:00.0",
+  "/sys/class/net/enP7s7/device/driver": "../../../../bus/pci/drivers/r8127",
+  "/sys/class/net/enp1s0f0np0/device/driver": "../../../../bus/pci/drivers/mlx5_core",
+  "/sys/class/net/enp1s0f1np1/device/driver": "../../../../bus/pci/drivers/mlx5_core",
+  "/sys/class/net/wlP9s9/device/driver": "../../../../bus/pci/drivers/mt7925e"
+}

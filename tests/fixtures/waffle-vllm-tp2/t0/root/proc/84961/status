@@ -1,0 +1,59 @@
+Name:	rpcbind
+Umask:	0022
+State:	S (sleeping)
+Tgid:	84961
+Ngid:	0
+Pid:	84961
+PPid:	1
+TracerPid:	0
+Uid:	112	112	112	112
+Gid:	65534	65534	65534	65534
+FDSize:	512
+Groups:	 
+NStgid:	84961
+NSpid:	84961
+NSpgid:	84961
+NSsid:	84961
+Kthread:	0
+VmPeak:	    8408 kB
+VmSize:	    8396 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	    3600 kB
+VmRSS:	    3308 kB
+RssAnon:	     488 kB
+RssFile:	    2820 kB
+RssShmem:	       0 kB
+VmData:	     340 kB
+VmStk:	     132 kB
+VmExe:	      52 kB
+VmLib:	    6304 kB
+VmPTE:	      60 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xffffffffffffff
+Threads:	1
+SigQ:	0/512927
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	0000000000000000
+SigIgn:	0000000000001a01
+SigCgt:	0000000000014006
+CapInh:	0000000000000000
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	000001ffffffffff
+CapAmb:	0000000000000000
+NoNewPrivs:	0
+Seccomp:	0
+Seccomp_filters:	0
+Speculation_Store_Bypass:	thread vulnerable
+SpeculationIndirectBranch:	unknown
+Cpus_allowed:	fffff
+Cpus_allowed_list:	0-19
+Mems_allowed:	00000000,00000001
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	5190
+nonvoluntary_ctxt_switches:	1

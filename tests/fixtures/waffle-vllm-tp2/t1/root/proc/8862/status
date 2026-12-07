@@ -1,0 +1,59 @@
+Name:	rsyslogd
+Umask:	0022
+State:	S (sleeping)
+Tgid:	8862
+Ngid:	0
+Pid:	8862
+PPid:	7584
+TracerPid:	0
+Uid:	1065638	1065638	1065638	1065638
+Gid:	1065638	1065638	1065638	1065638
+FDSize:	128
+Groups:	1065540 1065638 
+NStgid:	8862	332
+NSpid:	8862	332
+NSpgid:	8862	332
+NSsid:	8862	332
+Kthread:	0
+VmPeak:	  153124 kB
+VmSize:	  153124 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	    4416 kB
+VmRSS:	    4416 kB
+RssAnon:	     896 kB
+RssFile:	    3520 kB
+RssShmem:	       0 kB
+VmData:	   13856 kB
+VmStk:	     132 kB
+VmExe:	     756 kB
+VmLib:	    5848 kB
+VmPTE:	      76 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xffffffffffffff
+Threads:	3
+SigQ:	0/512927
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	0000000000000000
+SigIgn:	0000000001001206
+SigCgt:	0000000100314001
+CapInh:	0000000000000000
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	00000016112014c3
+CapAmb:	0000000000000000
+NoNewPrivs:	1
+Seccomp:	2
+Seccomp_filters:	9
+Speculation_Store_Bypass:	thread vulnerable
+SpeculationIndirectBranch:	unknown
+Cpus_allowed:	e7f9f
+Cpus_allowed_list:	0-4,7-14,17-19
+Mems_allowed:	00000000,00000001
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	270
+nonvoluntary_ctxt_switches:	9

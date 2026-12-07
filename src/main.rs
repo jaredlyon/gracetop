@@ -1,6 +1,8 @@
 mod collect;
 mod config;
 mod model;
+#[cfg(test)]
+mod replay_tests;
 mod sampler;
 mod source;
 mod ui;
@@ -65,7 +67,8 @@ impl Cli {
         if let Some(interval) = self.interval {
             cfg.interval_ms = interval;
         }
-        if self.json {
+        // One-shot modes take few ticks; re-probe engines on every one so each recorded step has its bodies.
+        if self.json || self.record.is_some() {
             cfg.engine_period_ms = cfg.engine_period_ms.min(cfg.interval_ms);
         }
         cfg

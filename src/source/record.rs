@@ -83,13 +83,13 @@ impl Redactor {
         if let Ok(passwd) = inner.read("/etc/passwd") {
             for line in passwd.lines() {
                 let mut fields = line.split(':');
-                let Some(name) = fields.next().filter(|name| name.len() >= 2) else {
+                let Some(name) = fields.next().filter(|name| name.len() >= 3) else {
                     continue;
                 };
                 let Some(uid) = fields.nth(1).and_then(|uid| uid.parse::<u32>().ok()) else {
                     continue;
                 };
-                if uid != 0 {
+                if uid >= 1000 && uid != 65534 {
                     self.users.push((name.into(), format!("user{uid}")));
                 }
             }
@@ -196,6 +196,22 @@ impl Redactor {
         redacted
     }
 
+    fn path(&self, path: &str) -> String {
+        let mut output = String::with_capacity(path.len());
+        for (index, component) in path.split('/').enumerate() {
+            if index != 0 {
+                output.push('/');
+            }
+            if let Some((_, replacement)) = self.users.iter().find(|(name, _)| name == component) {
+                output.push_str(replacement);
+                self.note("user names");
+            } else {
+                output.push_str(component);
+            }
+        }
+        output
+    }
+
     fn file(&mut self, path: &str, text: &str) -> String {
         let parts = path
             .split('/')
@@ -217,8 +233,10 @@ impl Redactor {
             for line in text.lines() {
                 let mut fields = line.split(':').map(str::to_owned).collect::<Vec<_>>();
                 if fields.len() == 7 {
-                    if fields[2] != "0" {
-                        fields[0] = format!("user{}", fields[2]);
+                    if let Some((_, replacement)) =
+                        self.users.iter().find(|(name, _)| name == &fields[0])
+                    {
+                        fields[0] = replacement.clone();
                     }
                     fields[4].clear();
                     fields[5].clear();
@@ -230,7 +248,7 @@ impl Redactor {
                     output.push('\n');
                 }
             }
-            output
+            return output;
         } else {
             text.into()
         };
@@ -337,9 +355,26 @@ impl<H: Host> RecordingHost<H> {
         }
     }
 
+    fn path(&self, path: &str) -> String {
+        if self.redact {
+            self.state.borrow().path(path)
+        } else {
+            path.into()
+        }
+    }
+
     fn write_map(&self, name: &str, map: &impl serde::Serialize) -> io::Result<()> {
-        let text = serde_json::to_string_pretty(map)?;
-        write_bytes(&self.dir.join(name), self.text(&text).as_bytes())
+        if self.redact {
+            let value = serde_json::to_value(map)?;
+            if let serde_json::Value::Object(entries) = value {
+                let entries = entries
+                    .into_iter()
+                    .map(|(key, value)| (self.path(&key), value))
+                    .collect::<serde_json::Map<_, _>>();
+                return write_json(&self.dir.join(name), &entries);
+            }
+        }
+        write_json(&self.dir.join(name), map)
     }
 
     fn record_error(&self, key: &str, kind: io::ErrorKind) -> io::Result<()> {
@@ -374,9 +409,9 @@ impl<H: Host> RecordingHost<H> {
     fn remove_success(&self, key: &str) -> io::Result<()> {
         let mut maps = self.maps.borrow_mut();
         let file = if let Some(key) = key.strip_prefix("http:") {
-            Some(stored_path(&self.dir.join("http"), key)?)
+            Some(stored_path(&self.dir.join("http"), &self.path(key))?)
         } else if let Some(key) = key.strip_prefix("docker:") {
-            Some(stored_path(&self.dir.join("docker"), key)?)
+            Some(stored_path(&self.dir.join("docker"), &self.path(key))?)
         } else if let Some(key) = key.strip_prefix("statvfs:") {
             if maps.statvfs.remove(key).is_some() {
                 self.write_map("statvfs.json", &maps.statvfs)?;
@@ -398,7 +433,7 @@ impl<H: Host> RecordingHost<H> {
             if forbidden(key) {
                 None
             } else {
-                Some(stored_path(&self.dir.join("root"), key)?)
+                Some(stored_path(&self.dir.join("root"), &self.path(key))?)
             }
         };
         if let Some(file) = file {
@@ -435,7 +470,10 @@ impl<H: Host> RecordingHost<H> {
         result: io::Result<String>,
     ) -> io::Result<String> {
         self.capture(key, result, |value| {
-            write_bytes(&stored_path(base, path)?, self.text(value).as_bytes())
+            write_bytes(
+                &stored_path(base, &self.path(path))?,
+                self.text(value).as_bytes(),
+            )
         })
     }
 }
@@ -449,14 +487,20 @@ impl<H: Host> Host for RecordingHost<H> {
             } else {
                 value.clone()
             };
-            write_bytes(&stored_path(&self.dir.join("root"), path)?, text.as_bytes())
+            write_bytes(
+                &stored_path(&self.dir.join("root"), &self.path(path))?,
+                text.as_bytes(),
+            )
         })
     }
     fn list(&self, dir: &str) -> io::Result<Vec<String>> {
         self.allowed(dir)?;
         self.capture(dir, self.inner.list(dir), |value| {
             let mut maps = self.maps.borrow_mut();
-            maps.lists.insert(dir.into(), value.clone());
+            maps.lists.insert(
+                dir.into(),
+                value.iter().map(|value| self.text(value)).collect(),
+            );
             self.write_map("lists.json", &maps.lists)
         })
     }
@@ -464,7 +508,7 @@ impl<H: Host> Host for RecordingHost<H> {
         self.allowed(path)?;
         self.capture(path, self.inner.read_link(path), |value| {
             let mut maps = self.maps.borrow_mut();
-            maps.links.insert(path.into(), value.clone());
+            maps.links.insert(path.into(), self.text(value));
             self.write_map("links.json", &maps.links)
         })
     }
@@ -498,7 +542,7 @@ impl<H: Host> Host for RecordingHost<H> {
             return match recorded {
                 Ok(text) => self.capture(&key, result, |_| {
                     write_bytes(
-                        &stored_path(&self.dir.join("docker"), path)?,
+                        &stored_path(&self.dir.join("docker"), &self.path(path))?,
                         text.as_bytes(),
                     )
                 }),
@@ -577,20 +621,28 @@ mod tests {
                 "/proc/sys/kernel/hostname" => Ok("private-node\n".into()),
                 "/etc/hosts" => Ok("127.0.0.1 localhost\n10.1.2.3 private-node peer alias\n127.0.1.1 loop-alias\n".into()),
                 "/proc/12/cmdline" => Ok("/opt/bin/python\0secret.py\0--token=secret\0".into()),
-                "/etc/passwd" => Ok("root:x:0:0:Administrator:/root:/bin/bash\nalice:x:1001:1001:Alice:/home/alice:/bin/bash\n".into()),
+                "/etc/passwd" => Ok("root:x:0:0:Administrator:/root:/bin/bash\nbin:x:2:2:bin:/bin:/usr/sbin/nologin\nsys:x:3:3:sys:/dev:/usr/sbin/nologin\nnobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\nab:x:1002:1002:Short:/home/ab:/bin/sh\nalice:x:1001:1001:Alice:/home/alice:/bin/bash\n".into()),
                 "/proc/meminfo" => Ok("MemTotal: 42 kB\n".into()),
                 "/proc/13/cmdline" => Ok("sshd: alice@notty\0".into()),
                 "/users" => Ok("/home/alice/x alicex alice-test alice_test alice2 root".into()),
+                "/system-paths" => Ok("/sys/class/net /bin/bash sys /home/alice".into()),
+                "/home/alice/sample" => Ok("alice".into()),
                 "/sample" => Ok("private-node peer alias 10.1.2.3 10.2.3.4 127.0.0.1 0.0.0.0 ab:cd:ef:12:34:56".into()),
                 "/proc/1/smaps" => Err(io::ErrorKind::PermissionDenied.into()),
                 path if forbidden(path) => panic!("must never read a serial"),
                 _ => Err(io::ErrorKind::NotFound.into()),
             }
         }
-        fn list(&self, _path: &str) -> io::Result<Vec<String>> {
+        fn list(&self, path: &str) -> io::Result<Vec<String>> {
+            if path == "/sys/class/net" {
+                return Ok(vec!["eth0".into(), "alice".into()]);
+            }
             Ok(vec!["1".into(), "12".into()])
         }
-        fn read_link(&self, _path: &str) -> io::Result<String> {
+        fn read_link(&self, path: &str) -> io::Result<String> {
+            if path == "/sys/class/net/eth0/device/driver" {
+                return Ok("/sys/bus/pci/drivers/mlx5_core".into());
+            }
             Ok("socket:[55]".into())
         }
         fn statvfs(&self, mount: &str) -> io::Result<FsStat> {
@@ -754,7 +806,7 @@ mod tests {
         assert_eq!(fixture.read("/proc/12/cmdline").unwrap(), "python");
         assert_eq!(
             fixture.read("/etc/passwd").unwrap(),
-            "root:x:0:0:::/bin/bash\nuser1001:x:1001:1001:::/bin/bash\n"
+            "root:x:0:0:::/bin/bash\nbin:x:2:2:::/usr/sbin/nologin\nsys:x:3:3:::/usr/sbin/nologin\nnobody:x:65534:65534:::/usr/sbin/nologin\nab:x:1002:1002:::/bin/sh\nuser1001:x:1001:1001:::/bin/bash\n"
         );
         assert!(
             fixture
@@ -866,6 +918,54 @@ mod tests {
         assert_eq!(
             fixture.read("/home/user1001/missing").unwrap_err().kind(),
             io::ErrorKind::NotFound
+        );
+    }
+    #[test]
+    fn human_redaction_preserves_system_paths_and_passwd_shells() {
+        let dir = tempfile::tempdir().unwrap();
+        let step = dir.path().join("t0");
+        let host = RecordingHost::new(Fake, &step, true).unwrap();
+        host.read("/system-paths").unwrap();
+        host.list("/sys/class/net").unwrap();
+        host.read_link("/sys/class/net/eth0/device/driver").unwrap();
+        assert!(host.read("/sys/class/net/missing").is_err());
+        host.read("/home/alice/sample").unwrap();
+        let fixture = FixtureHost::open(&step, &meta()).unwrap();
+        assert_eq!(
+            fixture.read("/system-paths").unwrap(),
+            "/sys/class/net /bin/bash sys /home/user1001"
+        );
+        assert_eq!(fixture.read("/home/user1001/sample").unwrap(), "user1001");
+        assert_eq!(
+            fixture.list("/sys/class/net").unwrap(),
+            ["eth0", "user1001"]
+        );
+        assert_eq!(
+            fixture
+                .read_link("/sys/class/net/eth0/device/driver")
+                .unwrap(),
+            "/sys/bus/pci/drivers/mlx5_core"
+        );
+        assert_eq!(
+            fixture.read("/sys/class/net/missing").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            host.text("bin sys daemon man nobody ab"),
+            "bin sys daemon man nobody ab"
+        );
+        assert_eq!(
+            host.path("/sys/alice-data/alice/file"),
+            "/sys/alice-data/user1001/file"
+        );
+        let mut redactor = host.state.borrow_mut();
+        redactor.users.push(("bash".into(), "user1003".into()));
+        assert_eq!(
+            redactor.file(
+                "/etc/passwd",
+                "root:x:0:0::/root:/bin/bash\nbash:x:1003:1003::/home/bash:/bin/bash\n"
+            ),
+            "root:x:0:0:::/bin/bash\nuser1003:x:1003:1003:::/bin/bash\n"
         );
     }
     #[test]

@@ -1,0 +1,59 @@
+Name:	docker
+Umask:	0002
+State:	S (sleeping)
+Tgid:	797808
+Ngid:	0
+Pid:	797808
+PPid:	797804
+TracerPid:	0
+Uid:	1000	1000	1000	1000
+Gid:	1000	1000	1000	1000
+FDSize:	64
+Groups:	4 27 29 30 46 100 123 988 1000 
+NStgid:	797808
+NSpid:	797808
+NSpgid:	797808
+NSsid:	797808
+Kthread:	0
+VmPeak:	 2168384 kB
+VmSize:	 2104760 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	   27332 kB
+VmRSS:	   27332 kB
+RssAnon:	    9380 kB
+RssFile:	   17952 kB
+RssShmem:	       0 kB
+VmData:	  173052 kB
+VmStk:	     132 kB
+VmExe:	   11080 kB
+VmLib:	    1804 kB
+VmPTE:	     280 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xffffffffffffff
+Threads:	12
+SigQ:	0/512927
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	fffffffc3bba3a00
+SigIgn:	0000000000000000
+SigCgt:	fffffffd7fc1feff
+CapInh:	0000000000000000
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	000001ffffffffff
+CapAmb:	0000000000000000
+NoNewPrivs:	0
+Seccomp:	0
+Seccomp_filters:	0
+Speculation_Store_Bypass:	thread vulnerable
+SpeculationIndirectBranch:	unknown
+Cpus_allowed:	fffff
+Cpus_allowed_list:	0-19
+Mems_allowed:	00000000,00000001
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	11
+nonvoluntary_ctxt_switches:	0

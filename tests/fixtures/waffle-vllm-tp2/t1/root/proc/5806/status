@@ -1,0 +1,59 @@
+Name:	systemd-journal
+Umask:	0022
+State:	S (sleeping)
+Tgid:	5806
+Ngid:	0
+Pid:	5806
+PPid:	5656
+TracerPid:	0
+Uid:	1131072	1131072	1131072	1131072
+Gid:	1131072	1131072	1131072	1131072
+FDSize:	64
+Groups:	 
+NStgid:	5806	77
+NSpid:	5806	77
+NSpgid:	5806	77
+NSsid:	5806	77
+Kthread:	0
+VmPeak:	  287848 kB
+VmSize:	  214324 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	   27612 kB
+VmRSS:	   27612 kB
+RssAnon:	    1216 kB
+RssFile:	   26392 kB
+RssShmem:	       4 kB
+VmData:	   33780 kB
+VmStk:	     132 kB
+VmExe:	     172 kB
+VmLib:	   14128 kB
+VmPTE:	     148 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xffffffffffffff
+Threads:	1
+SigQ:	1/512927
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	0008000400004a02
+SigIgn:	0000000000001000
+SigCgt:	0000000100000040
+CapInh:	0000000000000000
+CapPrm:	00000025402800cf
+CapEff:	00000025402800cf
+CapBnd:	00000025402800cf
+CapAmb:	0000000000000000
+NoNewPrivs:	1
+Seccomp:	2
+Seccomp_filters:	14
+Speculation_Store_Bypass:	thread vulnerable
+SpeculationIndirectBranch:	unknown
+Cpus_allowed:	e7f9f
+Cpus_allowed_list:	0-4,7-14,17-19
+Mems_allowed:	00000000,00000001
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	12333
+nonvoluntary_ctxt_switches:	56

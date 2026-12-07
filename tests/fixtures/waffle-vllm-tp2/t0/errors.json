@@ -1,0 +1,13 @@
+{
+  "/proc/3232763/fd": "permission_denied",
+  "/sys/class/hwmon/hwmon8/temp1_label": "not_found",
+  "/sys/class/net/enP7s7/wireless": "not_found",
+  "/sys/class/net/tailscale0/device/driver": "not_found",
+  "/sys/class/net/tailscale0/wireless": "not_found",
+  "http:11434/metrics": "connection_refused",
+  "http:30000/metrics": "connection_refused",
+  "http:8080/api/ps": "other",
+  "http:8080/metrics": "other",
+  "http:8080/system_stats": "other",
+  "http:8188/metrics": "connection_refused"
+}

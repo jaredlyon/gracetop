@@ -1,0 +1,59 @@
+Name:	systemd-logind
+Umask:	0022
+State:	S (sleeping)
+Tgid:	1847
+Ngid:	0
+Pid:	1847
+PPid:	1
+TracerPid:	0
+Uid:	0	0	0	0
+Gid:	0	0	0	0
+FDSize:	256
+Groups:	 
+NStgid:	1847
+NSpid:	1847
+NSpgid:	1847
+NSsid:	1847
+Kthread:	0
+VmPeak:	   19580 kB
+VmSize:	   18812 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	    9280 kB
+VmRSS:	    8856 kB
+RssAnon:	    2068 kB
+RssFile:	    6788 kB
+RssShmem:	       0 kB
+VmData:	    1572 kB
+VmStk:	     132 kB
+VmExe:	     260 kB
+VmLib:	   14480 kB
+VmPTE:	      80 kB
+VmSwap:	      16 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xffffffffffffff
+Threads:	1
+SigQ:	3/512927
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	0008000200014003
+SigIgn:	0000000400001000
+SigCgt:	0000000000000000
+CapInh:	0000000000000000
+CapPrm:	000000024420020f
+CapEff:	000000024420020f
+CapBnd:	000000024420020f
+CapAmb:	0000000000000000
+NoNewPrivs:	1
+Seccomp:	2
+Seccomp_filters:	19
+Speculation_Store_Bypass:	thread vulnerable
+SpeculationIndirectBranch:	unknown
+Cpus_allowed:	fffff
+Cpus_allowed_list:	0-19
+Mems_allowed:	00000000,00000001
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	57116
+nonvoluntary_ctxt_switches:	84

@@ -29,6 +29,9 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
+[profile.dist]
+inherits = "release"
+
 [package.metadata.deb]
 maintainer = "Jared Lyon <jaredalyon@gmail.com>"
 section = "utils"

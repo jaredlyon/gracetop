@@ -1,0 +1,59 @@
+Name:	cloudflared
+Umask:	0022
+State:	S (sleeping)
+Tgid:	1401214
+Ngid:	0
+Pid:	1401214
+PPid:	1401188
+TracerPid:	0
+Uid:	65532	65532	65532	65532
+Gid:	65532	65532	65532	65532
+FDSize:	64
+Groups:	65532 
+NStgid:	1401214	1
+NSpid:	1401214	1
+NSpgid:	1401214	1
+NSsid:	1401214	1
+Kthread:	0
+VmPeak:	 1295788 kB
+VmSize:	 1295788 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	   46412 kB
+VmRSS:	   34936 kB
+RssAnon:	   17128 kB
+RssFile:	   17808 kB
+RssShmem:	       0 kB
+VmData:	  102860 kB
+VmStk:	     132 kB
+VmExe:	   10508 kB
+VmLib:	       8 kB
+VmPTE:	     196 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xffffffffffffff
+Threads:	16
+SigQ:	0/512927
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	fffffffc3bba3a00
+SigIgn:	0000000000000000
+SigCgt:	fffffffd7fc1feff
+CapInh:	0000000000000000
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	00000000a80425fb
+CapAmb:	0000000000000000
+NoNewPrivs:	0
+Seccomp:	2
+Seccomp_filters:	1
+Speculation_Store_Bypass:	thread vulnerable
+SpeculationIndirectBranch:	unknown
+Cpus_allowed:	fffff
+Cpus_allowed_list:	0-19
+Mems_allowed:	00000000,00000001
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	64
+nonvoluntary_ctxt_switches:	3

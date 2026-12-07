@@ -1,0 +1,59 @@
+Name:	VLLM::EngineCor
+Umask:	0022
+State:	R (running)
+Tgid:	3232627
+Ngid:	0
+Pid:	3232627
+PPid:	3232232
+TracerPid:	0
+Uid:	0	0	0	0
+Gid:	0	0	0	0
+FDSize:	128
+Groups:	0 44 993 
+NStgid:	3232627	192
+NSpid:	3232627	192
+NSpgid:	3232226	67
+NSsid:	3232226	67
+Kthread:	0
+VmPeak:	22132716 kB
+VmSize:	22103804 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	 1785180 kB
+VmRSS:	 1549080 kB
+RssAnon:	 1127176 kB
+RssFile:	  421452 kB
+RssShmem:	     452 kB
+VmData:	 4768824 kB
+VmStk:	     136 kB
+VmExe:	    6200 kB
+VmLib:	 2654008 kB
+VmPTE:	    5204 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xffffffffffffff
+Threads:	78
+SigQ:	3/512927
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	0000000000000000
+SigIgn:	0000000001001000
+SigCgt:	0000000100004402
+CapInh:	0000000000000000
+CapPrm:	000001ffffffffff
+CapEff:	000001ffffffffff
+CapBnd:	000001ffffffffff
+CapAmb:	0000000000000000
+NoNewPrivs:	0
+Seccomp:	0
+Seccomp_filters:	0
+Speculation_Store_Bypass:	thread vulnerable
+SpeculationIndirectBranch:	unknown
+Cpus_allowed:	fffff
+Cpus_allowed_list:	0-19
+Mems_allowed:	00000000,00000001
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	172432
+nonvoluntary_ctxt_switches:	52705

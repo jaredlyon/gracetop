@@ -1,0 +1,17 @@
+{
+  "/proc/802320/fd": "permission_denied",
+  "/sys/class/hwmon/hwmon14/temp1_label": "not_found",
+  "/sys/class/net/enP7s7/wireless": "not_found",
+  "/sys/class/net/tailscale0/device/driver": "not_found",
+  "/sys/class/net/tailscale0/wireless": "not_found",
+  "/sys/devices/system/cpu/cpu16/cpufreq/cpuinfo_avg_freq": "timed_out",
+  "/sys/devices/system/cpu/cpu18/cpufreq/cpuinfo_avg_freq": "timed_out",
+  "/sys/devices/system/cpu/cpu19/cpufreq/cpuinfo_avg_freq": "timed_out",
+  "/sys/devices/system/cpu/cpu7/cpufreq/cpuinfo_avg_freq": "timed_out",
+  "/sys/devices/system/cpu/cpu8/cpufreq/cpuinfo_avg_freq": "timed_out",
+  "http:11434/metrics": "connection_refused",
+  "http:30000/metrics": "connection_refused",
+  "http:8000/metrics": "connection_refused",
+  "http:8080/metrics": "connection_refused",
+  "http:8188/metrics": "connection_refused"
+}

@@ -571,9 +571,13 @@ pub fn cpu(f: &mut Frame, area: Rect, c: &Cpu, _h: &History, t: &Theme) {
             row,
             Line::styled(
                 format!(
-                    "{} {} {}% avg {} / max {} MHz",
+                    "{}{} {}% avg {} / max {} MHz",
                     cluster.kind,
-                    if cluster.perf { "perf" } else { "eff" },
+                    match cluster.kind.as_str() {
+                        "X925" => " perf",
+                        "A725" => " eff",
+                        _ => "",
+                    },
                     rounded(&cluster.busy_pct),
                     integer(&cluster.avg_freq_mhz),
                     integer(&cluster.max_freq_mhz)
@@ -948,6 +952,19 @@ pub fn processes(f: &mut Frame, area: Rect, p: &[Process], view: &ProcView, t: &
     );
     let border = block(title, Level::Ok, t);
     let visible = usize::from(border.inner(area).height.saturating_sub(1));
+    let shown = [
+        true,
+        true,
+        true,
+        true,
+        true,
+        area.width >= 100,
+        true,
+        area.width >= 90,
+        true,
+        true,
+        true,
+    ];
     let rows = visible_processes(p, view)
         .into_iter()
         .take(visible)
@@ -965,18 +982,24 @@ pub fn processes(f: &mut Frame, area: Rect, p: &[Process], view: &ProcView, t: &
                 ));
             }
             let gpu = p.gpu_bytes.as_ref().map(amount).unwrap_or_default();
-            Row::new(vec![
-                Cell::from(p.pid.to_string()),
-                Cell::from(p.user.clone()),
-                Cell::from(name),
-                Cell::from(val(&p.cpu_pct, |v| format!("{v:.1}"))),
-                Cell::from(bytes(p.rss_bytes)),
-                Cell::from(gpu),
-                Cell::from(p.peak_gpu_bytes.map(bytes).unwrap_or_default()),
-                Cell::from(bytes(p.footprint_bytes)),
-                Cell::from(p.hints.join(", ")).style(t.level(Level::Warn)),
-                Cell::from(p.cmd.clone()),
-            ])
+            Row::new(
+                [
+                    Cell::from(p.pid.to_string()),
+                    Cell::from(p.user.clone()),
+                    Cell::from(name),
+                    Cell::from(val(&p.cpu_pct, |v| format!("{v:.1}"))),
+                    Cell::from(bytes(p.rss_bytes)),
+                    Cell::from(bytes(p.peak_rss_bytes)),
+                    Cell::from(gpu),
+                    Cell::from(p.peak_gpu_bytes.map(bytes).unwrap_or_default()),
+                    Cell::from(bytes(p.footprint_bytes)),
+                    Cell::from(p.hints.join(", ")).style(t.level(Level::Warn)),
+                    Cell::from(p.cmd.clone()),
+                ]
+                .into_iter()
+                .zip(shown)
+                .filter_map(|(cell, shown)| shown.then_some(cell)),
+            )
             .style(t.text())
         });
     let widths = [
@@ -987,25 +1010,35 @@ pub fn processes(f: &mut Frame, area: Rect, p: &[Process], view: &ProcView, t: &
         Constraint::Length(9),
         Constraint::Length(9),
         Constraint::Length(9),
+        Constraint::Length(9),
         Constraint::Length(10),
         Constraint::Length(13),
         Constraint::Min(0),
-    ];
+    ]
+    .into_iter()
+    .zip(shown)
+    .filter_map(|(width, shown)| shown.then_some(width));
     f.render_widget(
         Table::new(rows, widths)
             .header(
-                Row::new([
-                    "PID",
-                    "USER",
-                    "NAME",
-                    "CPU%",
-                    "RSS",
-                    "GPU",
-                    "PEAK GPU",
-                    "FOOTPRINT",
-                    "HINT",
-                    "CMD",
-                ])
+                Row::new(
+                    [
+                        "PID",
+                        "USER",
+                        "NAME",
+                        "CPU%",
+                        "RSS",
+                        "PEAK RSS",
+                        "GPU",
+                        "PEAK GPU",
+                        "FOOTPRINT",
+                        "HINT",
+                        "CMD",
+                    ]
+                    .into_iter()
+                    .zip(shown)
+                    .filter_map(|(title, shown)| shown.then_some(title)),
+                )
                 .style(t.title()),
             )
             .column_spacing(1)
@@ -1532,6 +1565,80 @@ mod tests {
             })
             .expect("cores");
         assert!(buffer_line(&terminal, 2).contains("C0"));
+    }
+
+    #[test]
+    fn cpu_qualifiers_only_describe_known_arm_core_kinds() {
+        let mut c = snapshot().cpu;
+        let mut terminal = Terminal::new(TestBackend::new(80, 3)).expect("terminal");
+        for (kind, perf, expected) in [
+            ("X925", false, "X925 perf 50%"),
+            ("A725", true, "A725 eff 50%"),
+            ("cpu", false, "cpu 50%"),
+            ("part 0xd49", true, "part 0xd49 50%"),
+        ] {
+            c.clusters[0].kind = kind.into();
+            c.clusters[0].perf = perf;
+            terminal
+                .draw(|f| {
+                    cpu(
+                        f,
+                        f.area(),
+                        &c,
+                        &History::default(),
+                        &Theme { color: false },
+                    )
+                })
+                .expect("draw");
+            let row = buffer_line(&terminal, 1);
+            assert!(row.contains(expected));
+            if !matches!(kind, "X925" | "A725") {
+                assert!(!row.contains("perf"));
+                assert!(!row.contains("eff"));
+            }
+        }
+    }
+
+    #[test]
+    fn process_peak_columns_render_values_and_yield_to_narrow_tables() {
+        let mut p = process(7, "worker", Some(Val::Ok(4 << 20)), Val::Ok(25.0), 2 << 20);
+        p.peak_rss_bytes = 8 << 20;
+        p.peak_gpu_bytes = Some(16 << 20);
+        p.cmd = "command-with-a-long-tail".repeat(5);
+        for width in [80, 95, 100, 120, 200] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 5)).expect("terminal");
+            terminal
+                .draw(|f| {
+                    processes(
+                        f,
+                        f.area(),
+                        std::slice::from_ref(&p),
+                        &ProcView::default(),
+                        &Theme { color: false },
+                    )
+                })
+                .expect("draw");
+            let header = buffer_line(&terminal, 1);
+            let row = buffer_line(&terminal, 2);
+            if width < 100 {
+                assert!(!header.contains("PEAK RSS"));
+            }
+            if width < 90 {
+                assert!(!header.contains("PEAK GPU"));
+            }
+            if width >= 120 {
+                let rss = header.find("RSS").expect("RSS");
+                let peak_rss = header.find("PEAK RSS").expect("PEAK RSS");
+                let gpu = header[peak_rss + 8..].find("GPU").expect("GPU") + peak_rss + 8;
+                let peak_gpu = header.find("PEAK GPU").expect("PEAK GPU");
+                assert!(rss < peak_rss && peak_rss < gpu && gpu < peak_gpu);
+                assert!(row[rss..peak_rss].contains("2.0 MiB"));
+                assert!(row[peak_rss..gpu].contains("8.0 MiB"));
+                assert!(row[gpu..peak_gpu].contains("4.0 MiB"));
+                assert!(row[peak_gpu..].contains("16.0 MiB"));
+                assert_eq!(row.contains("command-with-a-long-tail"), width == 200);
+            }
+        }
     }
 
     #[test]
