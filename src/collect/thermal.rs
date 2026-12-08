@@ -16,6 +16,7 @@ impl ThermalCollector {
         let mut sensors = Vec::new();
         let mut fans_rpm = Vec::new();
         let mut power_rails = Vec::new();
+        let mut unreadable_sensors = BTreeSet::new();
         let mut critical: Option<f64> = None;
         for zone in host.list("/sys/class/thermal").unwrap_or_default() {
             if !zone.starts_with("thermal_zone") {
@@ -33,10 +34,12 @@ impl ThermalCollector {
                         .map(str::to_owned)
                 })
                 .or_else(|| text(host, &format!("{base}/type")));
-            if let (Some(name), Some(temp_c)) =
-                (name, scaled(host, &format!("{base}/temp"), 1000.0))
-            {
-                sensors.push(Sensor { name, temp_c });
+            if let Some(name) = name {
+                if let Some(temp_c) = scaled(host, &format!("{base}/temp"), 1000.0) {
+                    sensors.push(Sensor { name, temp_c });
+                } else {
+                    unreadable_sensors.insert(name);
+                }
             }
             for file in host.list(&base).unwrap_or_default() {
                 let Some(trip) = file
@@ -63,15 +66,16 @@ impl ThermalCollector {
             let mut powers = BTreeSet::new();
             for file in host.list(&base).unwrap_or_default() {
                 if let Some(stem) = numbered(&file, "temp", "_input") {
+                    let label = text(host, &format!("{base}/{stem}_label"));
+                    let sensor_name = label
+                        .map_or_else(|| name.clone(), |l| format!("{name} {}", l.to_lowercase()));
                     if let Some(temp_c) = scaled(host, &format!("{base}/{file}"), 1000.0) {
-                        let label = text(host, &format!("{base}/{stem}_label"));
                         sensors.push(Sensor {
-                            name: label.map_or_else(
-                                || name.clone(),
-                                |l| format!("{name} {}", l.to_lowercase()),
-                            ),
+                            name: sensor_name,
                             temp_c,
                         });
+                    } else {
+                        unreadable_sensors.insert(sensor_name);
                     }
                 } else if numbered(&file, "fan", "_input").is_some() {
                     if let Some(rpm) =
@@ -81,17 +85,24 @@ impl ThermalCollector {
                     }
                 } else if let Some(stem) = numbered(&file, "power", "_input")
                     .or_else(|| numbered(&file, "power", "_average"))
+                    && name != "acpi_fan"
                 {
                     powers.insert(stem.to_owned());
                 }
             }
             for stem in powers {
+                let label = text(host, &format!("{base}/{stem}_label"));
+                if name == "spbm"
+                    && !matches!(label.as_deref(), Some("sys_total" | "soc_pkg" | "dc_input"))
+                {
+                    continue;
+                }
                 if let Some(watts) = scaled(host, &format!("{base}/{stem}_input"), 1_000_000.0)
                     .or_else(|| scaled(host, &format!("{base}/{stem}_average"), 1_000_000.0))
+                    && (name != "spbm" || watts < 4_294_967.295)
                 {
                     power_rails.push(PowerRail {
-                        name: text(host, &format!("{base}/{stem}_label"))
-                            .unwrap_or_else(|| format!("{name} {stem}")),
+                        name: label.unwrap_or_else(|| format!("{name} {stem}")),
                         watts,
                     });
                 }
@@ -125,6 +136,7 @@ impl ThermalCollector {
                 sensors,
                 fans_rpm,
                 power_rails,
+                unreadable_sensors: unreadable_sensors.into_iter().collect(),
                 critical_c: critical
                     .map(Val::Ok)
                     .unwrap_or_else(|| Val::na("not supported")),
@@ -170,6 +182,126 @@ mod tests {
         fs::write(path, text).unwrap();
     }
 
+    fn sample(root: &Path) -> (Thermal, Vec<Alert>) {
+        let host = FixtureHost::open(
+            root,
+            &FixtureMeta {
+                steps: 1,
+                dt_ms: 1000,
+                euid: 1000,
+                page_size: 4096,
+                clock_ticks: 100,
+                redacted: true,
+                step_dt_ms: Vec::new(),
+            },
+        )
+        .unwrap();
+        let cfg = Config::default();
+        let ctx = Ctx {
+            now_unix_ms: 0,
+            dt_secs: None,
+            cfg: &cfg,
+        };
+        ThermalCollector::new().sample(&host, &ctx)
+    }
+
+    #[test]
+    fn acpi_fan_power_is_not_a_system_power_rail() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let base = "/sys/class/hwmon/hwmon0";
+        put(root, &format!("{base}/name"), "acpi_fan");
+        put(root, &format!("{base}/fan1_input"), "2");
+        put(root, &format!("{base}/power1_input"), "5000");
+        put(root, &format!("{base}/power2_average"), "5000");
+        let (thermal, _) = sample(root);
+        assert!(thermal.power_rails.is_empty());
+        assert_eq!(thermal.fans_rpm, vec![2]);
+    }
+
+    #[test]
+    fn spbm_only_reports_selected_rails_with_valid_readings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let base = "/sys/class/hwmon/hwmon0";
+        put(root, &format!("{base}/name"), "spbm");
+        for (i, label, input) in [
+            (1, "sys_total", "50000000"),
+            (2, "soc_pkg", "30000000"),
+            (3, "gpu", "10000000"),
+            (4, "dc_input", "55000000"),
+            (5, "sys_total", "4294967295000"),
+            (6, "soc_pkg", "4294967296000"),
+        ] {
+            put(root, &format!("{base}/power{i}_label"), label);
+            put(root, &format!("{base}/power{i}_input"), input);
+        }
+        put(root, &format!("{base}/power7_input"), "1000000");
+        let (thermal, _) = sample(root);
+        assert_eq!(
+            thermal.power_rails,
+            vec![
+                PowerRail {
+                    name: "sys_total".into(),
+                    watts: 50.0,
+                },
+                PowerRail {
+                    name: "soc_pkg".into(),
+                    watts: 30.0,
+                },
+                PowerRail {
+                    name: "dc_input".into(),
+                    watts: 55.0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn unreadable_wifi_temperature_remains_visible_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "/sys/class/hwmon/hwmon0/name", "mt7925_phy0");
+        fs::write(
+            root.join("lists.json"),
+            r#"{"/sys/class/hwmon/hwmon0":["name","temp1_input"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("errors.json"),
+            r#"{"/sys/class/hwmon/hwmon0/temp1_input":"other"}"#,
+        )
+        .unwrap();
+        let (thermal, _) = sample(root);
+        assert_eq!(thermal.unreadable_sensors, vec!["mt7925_phy0"]);
+        assert!(thermal.sensors.is_empty());
+    }
+
+    #[test]
+    fn unreadable_sensor_names_are_sorted_deduplicated_and_labelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let zone = "/sys/class/thermal/thermal_zone0";
+        put(root, &format!("{zone}/device/path"), "\\_TZ_.TSOC");
+        put(root, &format!("{zone}/type"), "acpitz");
+        put(root, &format!("{zone}/temp"), "invalid");
+        put(root, "/sys/class/thermal/thermal_zone1/type", "TGPU");
+        let hwmon = "/sys/class/hwmon/hwmon0";
+        put(root, &format!("{hwmon}/name"), "nvme");
+        for i in 1..=2 {
+            put(root, &format!("{hwmon}/temp{i}_label"), "Composite");
+            put(root, &format!("{hwmon}/temp{i}_input"), "invalid");
+        }
+        put(root, "/sys/class/hwmon/hwmon1/name", "acpitz");
+        put(root, "/sys/class/hwmon/hwmon1/temp1_input", "invalid");
+        let (thermal, _) = sample(root);
+        assert_eq!(
+            thermal.unreadable_sensors,
+            vec!["TGPU", "TSOC", "nvme composite"]
+        );
+        assert!(thermal.sensors.is_empty());
+    }
+
     #[test]
     fn named_sensors_ignore_acpi_hwmon_layout_and_report_rails() {
         for split_acpi in [false, true] {
@@ -208,26 +340,7 @@ mod tests {
             put(root, &format!("{power}/power1_average"), "10000000");
             put(root, &format!("{power}/power1_label"), "CPU");
             put(root, &format!("{power}/fan1_input"), "2100");
-            let host = FixtureHost::open(
-                root,
-                &FixtureMeta {
-                    steps: 1,
-                    dt_ms: 1000,
-                    euid: 1000,
-                    page_size: 4096,
-                    clock_ticks: 100,
-                    redacted: true,
-                    step_dt_ms: Vec::new(),
-                },
-            )
-            .unwrap();
-            let cfg = Config::default();
-            let ctx = Ctx {
-                now_unix_ms: 0,
-                dt_secs: None,
-                cfg: &cfg,
-            };
-            let (thermal, alerts) = ThermalCollector::new().sample(&host, &ctx);
+            let (thermal, alerts) = sample(root);
             assert_eq!(
                 thermal.sensors,
                 vec![

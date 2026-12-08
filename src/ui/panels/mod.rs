@@ -107,6 +107,16 @@ pub(super) fn rounded(v: &Val<f64>) -> String {
     val(v, |v| format!("{v:.0}"))
 }
 
+/// Fan RPM, with "?" when 1-99: no spinning fan turns that slowly and a stopped one reads 0.
+/// The AI TOP ATOM firmware reports a constant 2 even at 88 °C under full GPU load.
+pub(super) fn fan_rpm(rpm: u32) -> String {
+    if (1..100).contains(&rpm) {
+        format!("{rpm}?")
+    } else {
+        rpm.to_string()
+    }
+}
+
 /// "HH:MM:SS" in local time, "n/a" when unrepresentable.
 pub(super) fn local_time(unix_ms: u64) -> String {
     let Ok(seconds) = libc::time_t::try_from(unix_ms / 1000) else {
@@ -128,6 +138,15 @@ pub(super) fn local_time(unix_ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn implausible_fan_rpm_is_marked_unverified() {
+        assert_eq!(fan_rpm(0), "0");
+        assert_eq!(fan_rpm(2), "2?");
+        assert_eq!(fan_rpm(99), "99?");
+        assert_eq!(fan_rpm(100), "100");
+        assert_eq!(fan_rpm(3260), "3260");
+    }
 
     fn alert(source: &str, level: Level) -> Alert {
         Alert {

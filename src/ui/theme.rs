@@ -80,13 +80,13 @@ impl Seg {
 
     pub fn label(self) -> &'static str {
         match self {
-            Seg::Gpu => "GPU",
-            Seg::Apps => "apps",
+            Seg::Gpu => "GPU alloc",
+            Seg::Apps => "anon",
             Seg::Shm => "shm",
             Seg::Kernel => "kernel",
             Seg::Cache => "cache",
             Seg::Unaccounted => "unaccounted",
-            Seg::Free => "free",
+            Seg::Free => "unused",
         }
     }
 }
