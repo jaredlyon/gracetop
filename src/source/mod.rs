@@ -2,6 +2,8 @@
 //! so the same collectors run against the live system, a recorded fixture, or a recording wrapper.
 //! Binding contract between modules: change only through the design doc.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io;
 use std::time::Duration;
 
@@ -44,6 +46,70 @@ pub trait Host {
     /// First persistence error of a recording wrapper (taken once); always None for live/fixture hosts.
     fn take_error(&self) -> Option<io::Error> {
         None
+    }
+}
+
+/// Shares hwmon input reads (including failures) between collectors for one tick.
+pub(crate) struct TickHost<'a> {
+    inner: &'a dyn Host,
+    inputs: RefCell<HashMap<String, io::Result<String>>>,
+}
+
+impl<'a> TickHost<'a> {
+    pub(crate) fn new(inner: &'a dyn Host) -> Self {
+        Self {
+            inner,
+            inputs: RefCell::new(HashMap::new()),
+        }
+    }
+}
+
+impl Host for TickHost<'_> {
+    fn read(&self, path: &str) -> io::Result<String> {
+        if !path.starts_with("/sys/class/hwmon/") || !path.ends_with("_input") {
+            return self.inner.read(path);
+        }
+        let mut inputs = self.inputs.borrow_mut();
+        if !inputs.contains_key(path) {
+            inputs.insert(path.to_owned(), self.inner.read(path));
+        }
+        match &inputs[path] {
+            Ok(value) => Ok(value.clone()),
+            Err(error) => Err(match error.raw_os_error() {
+                Some(code) => io::Error::from_raw_os_error(code),
+                None => io::Error::new(error.kind(), error.to_string()),
+            }),
+        }
+    }
+    fn list(&self, dir: &str) -> io::Result<Vec<String>> {
+        self.inner.list(dir)
+    }
+    fn read_link(&self, path: &str) -> io::Result<String> {
+        self.inner.read_link(path)
+    }
+    fn statvfs(&self, mount: &str) -> io::Result<FsStat> {
+        self.inner.statvfs(mount)
+    }
+    fn http_get(&self, port: u16, path: &str, timeout: Duration) -> io::Result<String> {
+        self.inner.http_get(port, path, timeout)
+    }
+    fn docker_get(&self, path: &str) -> io::Result<String> {
+        self.inner.docker_get(path)
+    }
+    fn nvme_smart(&self, ctrl: &str) -> io::Result<Smart> {
+        self.inner.nvme_smart(ctrl)
+    }
+    fn euid(&self) -> u32 {
+        self.inner.euid()
+    }
+    fn page_size(&self) -> u64 {
+        self.inner.page_size()
+    }
+    fn clock_ticks(&self) -> u64 {
+        self.inner.clock_ticks()
+    }
+    fn take_error(&self) -> Option<io::Error> {
+        self.inner.take_error()
     }
 }
 

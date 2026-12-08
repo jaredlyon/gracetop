@@ -300,7 +300,7 @@ pub fn cpu(f: &mut Frame, area: Rect, c: &Cpu, h: &History, t: &Theme) {
             area,
             false,
             TabPos::Left(0),
-            Line::styled(format!("pinned {}", c.pinned_cores), t.main()),
+            Line::styled(format!("busy≥95% {}", c.pinned_cores), t.main()),
             t.outline(BoxKind::Cpu, Level::Ok),
         );
     }
@@ -335,7 +335,10 @@ pub fn cpu(f: &mut Frame, area: Rect, c: &Cpu, h: &History, t: &Theme) {
         };
         let total = cluster.core_ids.len();
         let avg = if cluster.freq_cores == 0 && total > 0 {
-            "idle".into()
+            match &cluster.avg_freq_mhz {
+                Val::Unavailable(reason) if reason == "idle" => "idle".into(),
+                _ => "n/a".into(),
+            }
         } else if (cluster.freq_cores as usize) < total {
             format!(
                 "{} ({}/{total})",
@@ -637,7 +640,7 @@ mod tests {
         let output = contents(&render(80, cpu_height(&c, false, 80), |f, area| {
             cpu(f, area, &c, &h, &Theme::default_truecolor())
         }));
-        for expected in ["X925 perf", "C5", "C6", "load 1.20 2.30 3.40", "pinned 2"] {
+        for expected in ["X925 perf", "C5", "C6", "load 1.20 2.30 3.40", "busy≥95% 2"] {
             assert!(output.contains(expected), "missing {expected}: {output}");
         }
         assert!(output.contains("100% C6"));
@@ -647,7 +650,7 @@ mod tests {
     }
 
     #[test]
-    fn cpu_cluster_headers_show_measured_core_count_or_idle() {
+    fn cpu_cluster_headers_show_measured_core_count_or_unavailable_reason() {
         let mut c = cpu_data("X925");
         let core = c.cores[0].clone();
         c.cores = (0..10).map(|id| Core { id, ..core.clone() }).collect();
@@ -659,15 +662,29 @@ mod tests {
                 "X925 perf  avg 3000 (6/10) / max 3200 MHz",
             ),
             (0, Val::na("idle"), "X925 perf  avg idle / max 3200 MHz"),
+            (
+                0,
+                Val::na("needs root"),
+                "X925 perf  avg n/a / max 3200 MHz",
+            ),
+            (
+                0,
+                Val::na("not supported"),
+                "X925 perf  avg n/a / max 3200 MHz",
+            ),
+            (0, Val::na("I/O error"), "X925 perf  avg n/a / max 3200 MHz"),
             (10, Val::Ok(3000), "X925 perf  avg 3000 / max 3200 MHz"),
         ] {
             c.clusters[0].freq_cores = measured;
-            c.clusters[0].avg_freq_mhz = avg;
+            c.clusters[0].avg_freq_mhz = avg.clone();
             for core in &mut c.cores {
                 core.freq_mhz = if core.id < measured {
                     Val::Ok(3000)
                 } else {
-                    Val::na("idle")
+                    Val::na(match &avg {
+                        Val::Unavailable(reason) => reason.as_str(),
+                        _ => "idle",
+                    })
                 };
             }
             for compact in [false, true] {
@@ -707,6 +724,13 @@ mod tests {
                 80,
                 "X925 perf  avg idle",
                 "X925 perf  avg idle / max 3900 MHz",
+            ),
+            (
+                0,
+                Val::na("needs root"),
+                80,
+                "X925 perf  avg n/a",
+                "X925 perf  avg n/a / max 3900 MHz",
             ),
         ] {
             c.clusters[0].freq_cores = measured;
