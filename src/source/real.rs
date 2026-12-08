@@ -60,6 +60,7 @@ impl Host for RealHost {
         Ok(FsStat {
             total_bytes: stat.f_blocks.saturating_mul(stat.f_frsize),
             avail_bytes: stat.f_bavail.saturating_mul(stat.f_frsize),
+            free_bytes: Some(stat.f_bfree.saturating_mul(stat.f_frsize)),
         })
     }
 

@@ -115,12 +115,12 @@ fn headroom(m: &Memory, width: u16, t: &Theme) -> Line<'static> {
     };
     let mut optional = [
         format!(
-            " · big blocks {} (≥{})",
-            val(&m.large_free_bytes, |b| compact_bytes(*b)),
+            " · free ≥{} {}",
             compact_bytes(m.large_block_bytes),
+            val(&m.large_free_bytes, |b| compact_bytes(*b)),
         ),
         format!(
-            " · low {}",
+            " · session low {}",
             val(&m.lowest_available, |low| format!(
                 "{}@{}",
                 compact_bytes(low.bytes),
@@ -140,7 +140,7 @@ fn headroom(m: &Memory, width: u16, t: &Theme) -> Line<'static> {
         let mut extra = Line::raw(text.as_str()).width();
         if index == 1 && used + extra > usize::from(width) {
             *text = format!(
-                " · low {}",
+                " · session low {}",
                 val(&m.lowest_available, |low| format!(
                     "{}@{}",
                     compact_bytes(low.bytes),
@@ -244,9 +244,9 @@ pub fn memory(f: &mut Frame, area: Rect, m: &Memory, h: &History, alerts: &[&Ale
     let cells = [
         (
             if l.gpu_coverage.complete {
-                "GPU"
+                "GPU alloc"
             } else {
-                "GPU*"
+                "GPU alloc*"
             },
             l.gpu_bytes.get(),
             Seg::Gpu,
@@ -254,7 +254,7 @@ pub fn memory(f: &mut Frame, area: Rect, m: &Memory, h: &History, alerts: &[&Ale
             Grad::Cpu,
         ),
         (
-            "apps",
+            "anon",
             Some(l.apps_bytes),
             Seg::Apps,
             &h.mem_apps_frac,
@@ -268,7 +268,7 @@ pub fn memory(f: &mut Frame, area: Rect, m: &Memory, h: &History, alerts: &[&Ale
             Grad::Cached,
         ),
         (
-            "free",
+            "unused",
             Some(l.free_bytes),
             Seg::Free,
             &h.mem_free_frac,
@@ -301,6 +301,17 @@ pub fn memory(f: &mut Frame, area: Rect, m: &Memory, h: &History, alerts: &[&Ale
                 }
             },
         );
+        let label = if i == 0
+            && Line::raw(label).width() + Line::raw(&value).width() + 5 > usize::from(row.width)
+        {
+            if l.gpu_coverage.complete {
+                "GPU"
+            } else {
+                "GPU*"
+            }
+        } else {
+            label
+        };
         draw::divider(
             f.buffer_mut(),
             row,
@@ -444,7 +455,7 @@ mod tests {
         let divider = row(&buffer, 2);
         assert_eq!(buffer[(0, 2)].symbol(), "├");
         assert_eq!(buffer[(199, 2)].symbol(), "┤");
-        for label in ["GPU", "apps", "cache", "free"] {
+        for label in ["GPU alloc", "anon", "cache", "unused"] {
             assert!(divider.contains(label));
         }
         for x in [1, 51, 101, 151] {
@@ -461,24 +472,39 @@ mod tests {
 
     #[test]
     fn narrow_divider_retains_a_value_in_every_cell() {
-        for width in [80, 64] {
-            let buffer = render(width, 8, &sample(), &[]);
-            for (i, (label, value)) in [
-                ("GPU", "64.0"),
-                ("apps", "16.0G"),
-                ("cache", "16.0G"),
-                ("free", "24.0G"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let start = width * i as u16 / 4;
-                let end = width * (i as u16 + 1) / 4;
-                let cell: String = (start..end).map(|x| buffer[(x, 2)].symbol()).collect();
-                assert!(cell.contains(label), "{width} cols: missing {label}");
-                assert!(cell.contains(value), "{width} cols: {label} lost its value");
-                if width == 64 {
-                    assert!(!cell.contains('%'));
+        for width in [64, 80, 120, 200] {
+            for complete in [true, false] {
+                let mut m = sample();
+                m.ledger.gpu_coverage.complete = complete;
+                let buffer = render(width, 8, &m, &[]);
+                let gpu_label = match (width < 80, complete) {
+                    (true, true) => "GPU",
+                    (true, false) => "GPU*",
+                    (false, true) => "GPU alloc",
+                    (false, false) => "GPU alloc*",
+                };
+                for (i, (label, value)) in [
+                    (gpu_label, 64 << 30),
+                    ("anon", 16 << 30),
+                    ("cache", 16 << 30),
+                    ("unused", 24 << 30),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let start = width * i as u16 / 4;
+                    let end = width * (i as u16 + 1) / 4;
+                    let cell: String = (start..end).map(|x| buffer[(x, 2)].symbol()).collect();
+                    assert!(cell.contains(label), "{width} cols: missing {label}");
+                    assert!(
+                        cell.contains(&bytes(value).replace(' ', "─"))
+                            || cell.contains(&compact_bytes(value)),
+                        "{width} cols: {label} lost its value: {cell}"
+                    );
+                    assert_eq!(cell.chars().count(), usize::from(end - start));
+                    if width == 64 {
+                        assert!(!cell.contains('%'));
+                    }
                 }
             }
         }
@@ -509,11 +535,17 @@ mod tests {
         m.pressure.oom_kills_since_start = Val::Ok(2);
         let short = headroom(&m, 78, &Theme::off()).to_string();
         assert!(short.contains("OOM kills 2"));
-        assert!(!short.contains("big blocks"));
+        assert!(!short.contains("free ≥"));
         let wide = headroom(&m, 300, &Theme::off()).to_string();
-        for optional in ["big blocks", "≥4M", "low", "swap", "NVML 1/1"] {
+        for optional in ["free ≥4M 16.0G", "session low", "swap", "NVML 1/1"] {
             assert!(wide.contains(optional));
         }
+        m.large_block_bytes = 64 << 20;
+        assert!(
+            headroom(&m, 300, &Theme::off())
+                .to_string()
+                .contains("free ≥64M 16.0G")
+        );
     }
 
     #[test]
@@ -521,7 +553,7 @@ mod tests {
         let mut m = sample();
         m.ledger.gpu_coverage.complete = false;
         m.ledger.gpu_coverage.note = Some("one unknown allocation".into());
-        assert!(row(&render(200, 8, &m, &[]), 2).contains("GPU*"));
+        assert!(row(&render(200, 8, &m, &[]), 2).contains("GPU alloc*"));
         assert!(
             headroom(&m, 300, &Theme::off())
                 .to_string()
@@ -594,11 +626,11 @@ mod tests {
             at_unix_ms: 37_000,
         });
         let t = Theme::off();
-        let full = format!("low 32.0G@{}", local_time(37_000));
+        let full = format!("session low 32.0G@{}", local_time(37_000));
         let wide = headroom(&m, 300, &t).to_string();
         assert!(wide.contains(&full), "{wide}");
         let short = format!(
-            "low 32.0G@{}",
+            "session low 32.0G@{}",
             local_time(37_000).chars().take(5).collect::<String>()
         );
         let end = Line::raw(&wide[..wide.find(&full).unwrap() + full.len()]).width();

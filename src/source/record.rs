@@ -895,6 +895,7 @@ mod tests {
             Ok(FsStat {
                 total_bytes: 100,
                 avail_bytes: 20,
+                free_bytes: Some(30),
             })
         }
         fn http_get(&self, _port: u16, path: &str, _timeout: Duration) -> io::Result<String> {
@@ -991,7 +992,8 @@ mod tests {
             fixture.statvfs("/").unwrap(),
             FsStat {
                 total_bytes: 100,
-                avail_bytes: 20
+                avail_bytes: 20,
+                free_bytes: Some(30),
             }
         );
         assert_eq!(

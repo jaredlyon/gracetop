@@ -18,6 +18,8 @@ pub mod record;
 pub struct FsStat {
     pub total_bytes: u64,
     pub avail_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_bytes: Option<u64>,
 }
 
 /// Read-only view of the host. Paths are absolute ("/proc/meminfo").

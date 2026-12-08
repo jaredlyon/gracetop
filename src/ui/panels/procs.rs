@@ -24,7 +24,7 @@ pub fn engines_height(e: &[Engine]) -> u16 {
     }
 }
 
-/// Append a whole piece, so narrow engine rows lose their rightmost details first.
+/// Append a whole piece without clipping its value or unit.
 fn engine_piece(f: &mut Frame, row: Rect, x: &mut u16, text: String, style: Style) -> bool {
     let line = Line::styled(text, style);
     let width = line.width();
@@ -72,11 +72,12 @@ pub fn engines(f: &mut Frame, area: Rect, e: &[Engine], h: &History, t: &Theme) 
             continue;
         }
 
+        let legacy = engine.kind == "comfyui";
         let prefix = format!(
-            "{}:{} {}",
+            "{}:{}{}",
             engine.kind,
             engine.port,
-            engine.model.as_deref().unwrap_or("")
+            if legacy { " " } else { "" }
         );
         let prefix_width = Line::from(prefix.as_str()).width();
         f.render_widget(Paragraph::new(prefix).style(t.main()), row);
@@ -84,40 +85,86 @@ pub fn engines(f: &mut Frame, area: Rect, e: &[Engine], h: &History, t: &Theme) 
             continue;
         }
         let mut x = row.x + prefix_width as u16;
-        if let Some(kv) = engine.kv_cache_pct.get() {
-            let suffix = format!(" {kv:.0}%");
-            let needed = 5 + 10 + Line::from(suffix.as_str()).width();
-            if needed > usize::from(row.right() - x) {
-                continue;
-            }
-            engine_piece(f, row, &mut x, "  KV ".into(), t.main());
-            meter(
-                f.buffer_mut(),
-                Rect::new(x, row.y, 10, 1),
-                kv / 100.0,
-                Grad::Used,
-                t,
-            );
-            x += 10;
-            engine_piece(f, row, &mut x, suffix, t.grad(Grad::Used, kv));
-        } else if !engine_piece(f, row, &mut x, "  KV n/a".into(), t.inactive()) {
-            continue;
+        let run = format!(
+            "  run {} wait {}",
+            integer(&engine.running),
+            integer(&engine.waiting)
+        );
+        let run_width = Line::from(run.as_str()).width();
+        let kv = engine.kv_cache_pct.get();
+        let kv_suffix = kv.map(|kv| format!(" {kv:.0}%"));
+        let kv_width = kv_suffix
+            .as_ref()
+            .map_or(8, |suffix| 5 + 10 + Line::from(suffix.as_str()).width());
+        let mut available = usize::from(row.right() - x);
+        let show_run = !legacy && run_width <= available;
+        if show_run {
+            available -= run_width;
         }
-        if !engine_piece(
-            f,
-            row,
-            &mut x,
-            format!(
-                "  run {} wait {}",
-                integer(&engine.running),
-                integer(&engine.waiting)
-            ),
-            t.main(),
-        ) {
-            continue;
+        let show_kv = kv_width <= available;
+        if show_kv {
+            available -= kv_width;
         }
+        let show_run = if legacy {
+            show_kv && run_width <= available
+        } else {
+            show_run
+        };
+        if legacy && show_run {
+            available -= run_width;
+        }
+        let model = engine
+            .model
+            .as_deref()
+            .filter(|_| !legacy && available >= 8);
+        let model_width = model.map_or(0, |model| 1 + Line::from(model).width());
         let rate = format!(" {} tok/s", rounded(&engine.gen_tokens_per_s));
-        if 2 + 16 + Line::from(rate.as_str()).width() > usize::from(row.right() - x) {
+        let rate_width = 2 + 16 + Line::from(rate.as_str()).width();
+        let show_rate = (!legacy || show_run)
+            && rate_width
+                + if model.is_some() {
+                    model_width.min(8)
+                } else {
+                    0
+                }
+                <= available;
+        if show_rate {
+            available -= rate_width;
+        }
+        if let Some(model) = model {
+            let width = model_width.min(available);
+            engine_piece(f, row, &mut x, " ".into(), t.main());
+            let truncated = width < model_width;
+            let text_width = (width - 1 - usize::from(truncated)) as u16;
+            f.render_widget(
+                Paragraph::new(model).style(t.main()),
+                Rect::new(x, row.y, text_width, 1),
+            );
+            x += text_width;
+            if truncated {
+                engine_piece(f, row, &mut x, "…".into(), t.main());
+            }
+        }
+        if show_kv {
+            if let Some(kv) = kv {
+                engine_piece(f, row, &mut x, "  KV ".into(), t.main());
+                meter(
+                    f.buffer_mut(),
+                    Rect::new(x, row.y, 10, 1),
+                    kv / 100.0,
+                    Grad::Used,
+                    t,
+                );
+                x += 10;
+                engine_piece(f, row, &mut x, kv_suffix.unwrap(), t.grad(Grad::Used, kv));
+            } else {
+                engine_piece(f, row, &mut x, "  KV n/a".into(), t.inactive());
+            }
+        }
+        if show_run {
+            engine_piece(f, row, &mut x, run, t.main());
+        }
+        if !show_rate {
             continue;
         }
         x += 2;
@@ -334,9 +381,9 @@ pub fn processes(
         "CPU%",
         "",
         "RSS",
-        "PEAK RSS",
+        "SESS PEAK",
         "GPU",
-        "PEAK GPU",
+        "SESS PEAK",
         "FOOTPRINT",
         "HINT",
         "CMD",
@@ -768,11 +815,11 @@ mod tests {
                 })
                 .unwrap();
             let header = row(terminal.backend().buffer(), 1);
-            assert!(!header.contains("PEAK RSS") || width >= 100);
-            assert!(!header.contains("PEAK GPU") || width >= 90);
+            let peaks = header.matches("SESS PEAK").count();
+            assert!(peaks < 2 || width >= 100);
+            assert!(peaks == 0 || width >= 90);
             if width == 200 {
-                assert!(header.contains("PEAK RSS"));
-                assert!(header.contains("PEAK GPU"));
+                assert_eq!(peaks, 2);
                 let values = row(terminal.backend().buffer(), 2);
                 for value in [
                     "2.0 MiB",
@@ -814,6 +861,65 @@ mod tests {
         assert!(row(buf, 2).contains("ollama:11434 idle"));
         assert!(row(buf, 3).contains("ollama:11435 loaded: qwen 1.0 GiB"));
         assert_eq!(engines_height(&[]), 0);
+    }
+
+    #[test]
+    fn long_engine_models_leave_room_for_stats_and_token_rate() {
+        let mut e = engine("vllm");
+        e.model = Some("m".repeat(140));
+        e.running = Val::Ok(0);
+        e.waiting = Val::Ok(0);
+        for model in [e.model.clone(), Some("界".repeat(140)), None] {
+            e.model = model;
+            let mut terminal = Terminal::new(TestBackend::new(120, 3)).unwrap();
+            terminal
+                .draw(|f| {
+                    engines(
+                        f,
+                        f.area(),
+                        std::slice::from_ref(&e),
+                        &History::default(),
+                        &Theme::off(),
+                    )
+                })
+                .unwrap();
+            let rendered = row(terminal.backend().buffer(), 1);
+            assert!(rendered.contains("run 0 wait 0"), "{rendered}");
+            assert!(rendered.contains("KV ■■■■■····· 50%"), "{rendered}");
+            assert!(rendered.contains("42 tok/s"), "{rendered}");
+            assert_eq!(rendered.contains('…'), e.model.is_some(), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn narrow_engine_rows_keep_running_counts_before_kv_and_model() {
+        let mut e = engine("vllm");
+        e.model = Some("m".repeat(140));
+        for (width, kv, model, rate) in [
+            (26, false, false, false),
+            (45, true, false, false),
+            (60, true, true, false),
+            (120, true, true, true),
+        ] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 3)).unwrap();
+            terminal
+                .draw(|f| {
+                    engines(
+                        f,
+                        f.area(),
+                        std::slice::from_ref(&e),
+                        &History::default(),
+                        &Theme::off(),
+                    )
+                })
+                .unwrap();
+            let rendered = row(terminal.backend().buffer(), 1);
+            assert!(rendered.contains("vllm:8000"), "{rendered}");
+            assert!(rendered.contains("run 2 wait 1"), "{rendered}");
+            assert_eq!(rendered.contains("KV "), kv, "{rendered}");
+            assert_eq!(rendered.contains('…'), model, "{rendered}");
+            assert_eq!(rendered.contains("tok/s"), rate, "{rendered}");
+        }
     }
 
     #[test]
