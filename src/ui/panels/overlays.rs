@@ -118,11 +118,8 @@ pub fn thermal_overlay(
     if lines.is_empty() {
         lines.push(Line::styled("sensors n/a", t.inactive()));
     }
-    if !th.unreadable_sensors.is_empty() {
-        lines.push(Line::styled(
-            format!("unreadable: {}", th.unreadable_sensors.join(", ")),
-            t.inactive(),
-        ));
+    for name in &th.unreadable_sensors {
+        lines.push(Line::styled(format!("unreadable {name}"), t.inactive()));
     }
     for (i, rpm) in th.fans_rpm.iter().enumerate() {
         lines.push(Line::styled(
@@ -270,7 +267,8 @@ mod tests {
                     .collect();
                 for expected in [
                     "TGPU 64.0°C",
-                    "unreadable: mt7925_phy0, nvme composite",
+                    "unreadable mt7925_phy0",
+                    "unreadable nvme composite",
                     "fan1 1200 rpm",
                     "VDD_CPU 14.2 W",
                     "critical 105.0°C",
@@ -280,6 +278,19 @@ mod tests {
                 ] {
                     assert!(text.contains(expected), "missing {expected}");
                 }
+            }
+            if width >= 40 {
+                let buffer = terminal.backend().buffer();
+                let rows: Vec<String> = (0..height)
+                    .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+                    .collect();
+                let unreadable_rows: Vec<_> = rows
+                    .iter()
+                    .filter(|row| row.contains("unreadable "))
+                    .collect();
+                assert_eq!(unreadable_rows.len(), 2);
+                assert!(unreadable_rows[0].contains("unreadable mt7925_phy0"));
+                assert!(unreadable_rows[1].contains("unreadable nvme composite"));
             }
         }
     }

@@ -99,13 +99,11 @@ fn network(f: &mut Frame, area: Rect, net: &Net, h: &History, t: &Theme) {
             false,
             t,
         );
-        let current = h.net_bytes_per_s.back().copied().unwrap_or(0.0);
-        graph_label(
-            f,
-            graph_area,
-            format!("▼ {}/s", compact_bytes(current as u64)),
-            t,
-        );
+        let label = match h.net_bytes_per_s.back() {
+            Some(current) => format!("▼ {}/s", compact_bytes(*current as u64)),
+            None => "▼ n/a".into(),
+        };
+        graph_label(f, graph_area, label, t);
     } else {
         let rx_height = inner.height.div_ceil(2);
         for (area, history, grad, inverted, arrow) in [
@@ -129,15 +127,13 @@ fn network(f: &mut Frame, area: Rect, net: &Net, h: &History, t: &Theme) {
                 '▲',
             ),
         ] {
-            let current = history.back().copied().unwrap_or(0.0);
+            let label = match history.back() {
+                Some(current) => format!("{arrow} {}/s", compact_bytes(*current as u64)),
+                None => format!("{arrow} n/a"),
+            };
             let (samples, _) = draw::autoscale(history, draw::visible_samples(graph_width, t), 1.0);
             draw::graph(f.buffer_mut(), area, &samples, grad, inverted, t);
-            graph_label(
-                f,
-                area,
-                format!("{arrow} {}/s", compact_bytes(current as u64)),
-                t,
-            );
+            graph_label(f, area, label, t);
         }
     }
 }
@@ -658,6 +654,37 @@ mod tests {
                 .chars()
                 .any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
         );
+    }
+
+    #[test]
+    fn network_graph_labels_distinguish_missing_history_from_zero() {
+        for has_links in [false, true] {
+            let mut n = net();
+            if !has_links {
+                n.links.clear();
+            }
+            for sampled in [false, true] {
+                let mut h = History::default();
+                if sampled {
+                    h.net_bytes_per_s.push_back(0.0);
+                    h.fabric_rx_bytes_per_s.push_back(0.0);
+                    h.fabric_tx_bytes_per_s.push_back(0.0);
+                }
+                let mut terminal = Terminal::new(TestBackend::new(70, STRIP_HEIGHT)).unwrap();
+                terminal
+                    .draw(|f| network(f, f.area(), &n, &h, &Theme::off()))
+                    .unwrap();
+                let rendered = text(&terminal);
+                let expected = if sampled { "0B/s" } else { "n/a" };
+                assert!(rendered.contains(&format!("▼ {expected}")), "{rendered}");
+                if has_links {
+                    assert!(rendered.contains(&format!("▲ {expected}")), "{rendered}");
+                }
+                if !sampled {
+                    assert!(!rendered.contains("0B/s"), "{rendered}");
+                }
+            }
+        }
     }
 
     #[test]
