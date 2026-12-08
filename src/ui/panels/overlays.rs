@@ -1,5 +1,6 @@
 use ratatui::Frame;
 use ratatui::layout::Rect;
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 
@@ -69,7 +70,7 @@ pub fn missing_data(snap: &Snapshot) -> Vec<MissingData> {
         missing.push(MissingData {
             metric: "SMART health",
             why: "needs root".into(),
-            fix: "run gracetop with sudo, or see README › Optional data sources",
+            fix: "run gracetop with sudo (sudo \"$(command -v gracetop)\")",
         });
     }
     if snap.header.platform == Platform::Gb10 && snap.thermal.power_rails.is_empty() {
@@ -81,6 +82,7 @@ pub fn missing_data(snap: &Snapshot) -> Vec<MissingData> {
     }
     if let Val::Unavailable(reason) = &snap.gpu.devices
         && reason.starts_with("NVML unavailable:")
+        && snap.header.platform != Platform::NoNvidia
     {
         missing.push(MissingData {
             metric: "GPU metrics",
@@ -97,10 +99,47 @@ pub fn missing_data(snap: &Snapshot) -> Vec<MissingData> {
         missing.push(MissingData {
             metric: "CPU frequency",
             why: "needs root".into(),
-            fix: "run gracetop with sudo",
+            fix: "run gracetop with sudo (sudo \"$(command -v gracetop)\")",
         });
     }
     missing
+}
+
+fn wrapped_missing_lines(text: &str, prefix: &str, width: u16, style: Style) -> Vec<Line<'static>> {
+    let continuation = " ".repeat(Span::raw(prefix).width());
+    let available = usize::from(width).saturating_sub(continuation.len()).max(1);
+    let mut lines = Vec::new();
+    let mut line = prefix.to_owned();
+    let mut used = 0;
+    for word in text.split_whitespace() {
+        if used > 0 {
+            if used + 1 + Span::raw(word).width() > available {
+                lines.push(Line::styled(
+                    std::mem::replace(&mut line, continuation.clone()),
+                    style,
+                ));
+                used = 0;
+            } else {
+                line.push(' ');
+                used += 1;
+            }
+        }
+        let word = Line::raw(word);
+        for grapheme in word.styled_graphemes(style) {
+            let width = Span::raw(grapheme.symbol).width();
+            if used > 0 && used + width > available {
+                lines.push(Line::styled(
+                    std::mem::replace(&mut line, continuation.clone()),
+                    style,
+                ));
+                used = 0;
+            }
+            line.push_str(grapheme.symbol);
+            used += width;
+        }
+    }
+    lines.push(Line::styled(line, style));
+    lines
 }
 
 pub fn help_overlay(
@@ -130,12 +169,20 @@ pub fn help_overlay(
         lines.push(Line::styled("missing data: none", t.inactive()));
     } else {
         lines.push(Line::styled("missing data:", t.title()));
+        let width = area.width.min(100).saturating_sub(2);
         for entry in missing {
-            lines.push(Line::styled(
-                format!("  {}: {}", entry.metric, entry.why),
+            lines.extend(wrapped_missing_lines(
+                &format!("{}: {}", entry.metric, entry.why),
+                "  ",
+                width,
                 t.main(),
             ));
-            lines.push(Line::styled(format!("    → {}", entry.fix), t.inactive()));
+            lines.extend(wrapped_missing_lines(
+                entry.fix,
+                "    → ",
+                width,
+                t.inactive(),
+            ));
         }
     }
     lines.push(Line::from(""));
@@ -257,14 +304,18 @@ mod tests {
                 (
                     "SMART health",
                     "needs root",
-                    "run gracetop with sudo, or see README › Optional data sources",
+                    "run gracetop with sudo (sudo \"$(command -v gracetop)\")",
                 ),
                 (
                     "system power",
                     "no readable source on GB10 (NVML is GPU-only)",
                     "optional spbm kernel driver: github.com/antheas/spark_hwmon (root; see README)",
                 ),
-                ("CPU frequency", "needs root", "run gracetop with sudo"),
+                (
+                    "CPU frequency",
+                    "needs root",
+                    "run gracetop with sudo (sudo \"$(command -v gracetop)\")",
+                ),
             ],
         );
         snap.thermal.power_rails.push(PowerRail {
@@ -290,6 +341,8 @@ mod tests {
         assert!(missing_data(&snap).is_empty());
         let reason = "NVML unavailable: libnvidia-ml.so.1: cannot open shared object file";
         snap.gpu.devices = Val::na(reason);
+        assert!(missing_data(&snap).is_empty());
+        snap.header.platform = Platform::OtherNvidia;
         let missing = missing_data(&snap);
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].metric, "GPU metrics");
@@ -330,7 +383,7 @@ mod tests {
         for expected in [
             "missing data:",
             "SMART health: needs root",
-            "→ run gracetop with sudo, or see README › Optional data sources",
+            "→ run gracetop with sudo (sudo \"$(command -v gracetop)\")",
             "system power: no readable source on GB10",
         ] {
             assert!(text.contains(expected), "missing {expected}");
@@ -352,6 +405,65 @@ mod tests {
                 .collect();
             assert!(text.contains("missing data: none"));
         }
+    }
+
+    #[test]
+    fn narrow_help_preserves_the_entire_power_fix_and_scrolls_to_the_end() {
+        let snap = crate::ui::tests::snapshot();
+        let fix = missing_data(&snap)[0].fix;
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        let mut offset = 0;
+        terminal
+            .draw(|f| {
+                help_overlay(f, f.area(), Some(&snap), &mut offset, &Theme::off());
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..20)
+            .map(|y| (1..59).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect();
+        let text = rows
+            .iter()
+            .map(|row| row.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(text.contains(fix), "missing full fix: {text}");
+        assert!(
+            rows.iter()
+                .any(|row| row.starts_with("      github.com/antheas/spark_hwmon"))
+        );
+        offset = usize::MAX;
+        terminal
+            .draw(|f| {
+                let (_, max_offset) =
+                    help_overlay(f, f.area(), Some(&snap), &mut offset, &Theme::off());
+                assert_eq!(offset, max_offset);
+                assert!(max_offset > 0);
+            })
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("Every number's source: METRICS.md"));
+    }
+
+    #[test]
+    fn missing_lines_split_long_unicode_words_without_dropping_text() {
+        let text = "GPU metrics: NVML unavailable: /長いパス/libnvidia-ml.so.1";
+        let lines = wrapped_missing_lines(text, "  ", 16, Theme::off().main());
+        assert!(lines.iter().all(|line| line.width() <= 16));
+        let actual: String = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .flat_map(|span| span.content.chars())
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        let expected: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert_eq!(actual, expected);
     }
 
     #[test]

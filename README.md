@@ -102,7 +102,7 @@ runs the commands below. These are optional, manual administrator choices.
 | --- | --- |
 | GPU metrics | Install your distribution's NVIDIA driver, which supplies `libnvidia-ml.so.1` (NVML). Host panels work without it. The library is in versioned driver packages on Ubuntu, not a stable `libnvidia-ml1` package. |
 | Container names and published engine ports | Docker socket access; an administrator can use `sudo usermod -aG docker "$USER"`, then re-login. **Docker-group access is root-equivalent.** A missing name does not prove a permission failure, so it is not reported as one in help. |
-| SMART health and root-only CPU frequency reads | Run `sudo gracetop`. Root is not required for normal monitoring; gracetop never elevates itself. |
+| SMART health and root-only CPU frequency reads | Run `sudo "$(command -v gracetop)"` (the full path also works for `~/.local/bin` installs). Root is not required for normal monitoring; gracetop never elevates itself. |
 | GB10 system power | The third-party, out-of-tree [spbm kernel driver](https://github.com/antheas/spark_hwmon) requires root to install/load. It is untested on Gigabyte AI TOP ATOM. gracetop automatically reads its `sys_total`, `soc_pkg` and `dc_input` hwmon rails when available. NVML reports GPU power only. |
 
 ### SMART permissions: a udev group is not enough
@@ -121,7 +121,7 @@ limited set of Identify commands. Get Log Page is not an exception: file mode
 `CAP_SYS_ADMIN` to gracetop as a workaround; it is a broad privilege.
 NVMe controller access with the required privilege also allows admin commands
 that can modify the drive, even when the device was opened read-only.
-Use `sudo gracetop` only if you accept running the monitor as root.
+Use `sudo "$(command -v gracetop)"` only if you accept running the monitor as root.
 
 ## Usage
 
