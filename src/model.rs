@@ -249,7 +249,10 @@ pub struct CoreCluster {
     pub perf: bool,
     pub core_ids: Vec<u32>,
     pub busy_pct: Val<f64>,
+    /// Mean over `freq_cores` cores that reported a measured (or, without
+    /// cpuinfo_avg_freq, requested) frequency; idle cores answering EAGAIN are left out.
     pub avg_freq_mhz: Val<u32>,
+    pub freq_cores: u32,
     pub max_freq_mhz: Val<u32>,
 }
 
@@ -298,8 +301,12 @@ pub struct Thermal {
     /// Sorted hottest first.
     pub sensors: Vec<Sensor>,
     pub fans_rpm: Vec<u32>,
-    /// From spark_hwmon (or any hwmon power*_input) when present; empty otherwise.
+    /// Real power rails only: acpi_fan's _FPS rating is excluded; the spbm
+    /// (spark_hwmon) driver contributes sys_total / soc_pkg / dc_input when installed.
     pub power_rails: Vec<PowerRail>,
+    /// Sensors that exist (name readable) but whose temperature read failed,
+    /// e.g. "mt7925_phy0". Shown so "hottest" isn't mistaken for full coverage.
+    pub unreadable_sensors: Vec<String>,
     /// Lowest "critical" trip point across thermal zones.
     pub critical_c: Val<f64>,
     pub level: Level,
@@ -349,6 +356,9 @@ pub struct Filesystem {
     pub mount: String,
     pub total_bytes: u64,
     pub avail_bytes: u64,
+    /// total − f_bfree like df's Used; root-reserved blocks are not counted as used.
+    /// Falls back to total − avail when the source lacks f_bfree (old fixtures).
+    pub used_bytes: u64,
 }
 
 #[derive(Serialize, Clone, Debug)]

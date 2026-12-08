@@ -8,6 +8,7 @@ use crate::ui::draw;
 use crate::ui::format::val;
 use crate::ui::theme::{BoxKind, Seg, Theme};
 
+use super::fan_rpm;
 use super::strip::{smart_text, temperature};
 
 fn overlay(
@@ -117,8 +118,14 @@ pub fn thermal_overlay(
     if lines.is_empty() {
         lines.push(Line::styled("sensors n/a", t.inactive()));
     }
+    for name in &th.unreadable_sensors {
+        lines.push(Line::styled(format!("unreadable {name}"), t.inactive()));
+    }
     for (i, rpm) in th.fans_rpm.iter().enumerate() {
-        lines.push(Line::styled(format!("fan{} {rpm} rpm", i + 1), t.main()));
+        lines.push(Line::styled(
+            format!("fan{} {} rpm", i + 1, fan_rpm(*rpm)),
+            t.main(),
+        ));
     }
     for rail in &th.power_rails {
         lines.push(Line::styled(
@@ -200,6 +207,7 @@ mod tests {
                 name: "VDD_CPU".into(),
                 watts: 14.2,
             }],
+            unreadable_sensors: vec!["mt7925_phy0".into(), "nvme composite".into()],
             critical_c: Val::Ok(105.0),
             level: Level::Ok,
         };
@@ -236,6 +244,9 @@ mod tests {
                     .map(|c| c.symbol())
                     .collect();
                 assert!(text.contains("cycle process sort"));
+                for label in ["GPU alloc", "anon", "cache", "unused"] {
+                    assert!(text.contains(label), "missing {label}");
+                }
                 assert!(text.contains("signed residual;"));
                 assert!(text.contains("negative means overlap"));
                 assert!(text.contains("theme: Default"));
@@ -256,6 +267,8 @@ mod tests {
                     .collect();
                 for expected in [
                     "TGPU 64.0°C",
+                    "unreadable mt7925_phy0",
+                    "unreadable nvme composite",
                     "fan1 1200 rpm",
                     "VDD_CPU 14.2 W",
                     "critical 105.0°C",
@@ -265,6 +278,19 @@ mod tests {
                 ] {
                     assert!(text.contains(expected), "missing {expected}");
                 }
+            }
+            if width >= 40 {
+                let buffer = terminal.backend().buffer();
+                let rows: Vec<String> = (0..height)
+                    .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+                    .collect();
+                let unreadable_rows: Vec<_> = rows
+                    .iter()
+                    .filter(|row| row.contains("unreadable "))
+                    .collect();
+                assert_eq!(unreadable_rows.len(), 2);
+                assert!(unreadable_rows[0].contains("unreadable mt7925_phy0"));
+                assert!(unreadable_rows[1].contains("unreadable nvme composite"));
             }
         }
     }

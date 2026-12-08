@@ -8,7 +8,7 @@ use crate::ui::draw::{self, TabPos};
 use crate::ui::format::val;
 use crate::ui::theme::{BoxKind, Grad, Theme};
 
-use super::{box_level, compact_bytes, compact_rate, draw_alert_tabs, rounded};
+use super::{box_level, compact_bytes, compact_rate, draw_alert_tabs, fan_rpm, rounded};
 
 pub const STRIP_HEIGHT: u16 = 6;
 
@@ -86,7 +86,7 @@ fn network(f: &mut Frame, area: Rect, net: &Net, h: &History, t: &Theme) {
     }
     let graph_area = Rect::new(inner.x, inner.y, graph_width, inner.height);
     if net.links.is_empty() {
-        let (samples, max) = draw::autoscale(
+        let (samples, _) = draw::autoscale(
             &h.net_bytes_per_s,
             draw::visible_samples(graph_width, t),
             1.0,
@@ -99,15 +99,14 @@ fn network(f: &mut Frame, area: Rect, net: &Net, h: &History, t: &Theme) {
             false,
             t,
         );
-        graph_label(
-            f,
-            graph_area,
-            format!("▼ {}/s", compact_bytes(max as u64)),
-            t,
-        );
+        let label = match h.net_bytes_per_s.back() {
+            Some(current) => format!("▼ {}/s", compact_bytes(*current as u64)),
+            None => "▼ n/a".into(),
+        };
+        graph_label(f, graph_area, label, t);
     } else {
         let rx_height = inner.height.div_ceil(2);
-        for (area, samples, grad, inverted, arrow) in [
+        for (area, history, grad, inverted, arrow) in [
             (
                 Rect::new(inner.x, inner.y, graph_width, rx_height),
                 &h.fabric_rx_bytes_per_s,
@@ -128,15 +127,13 @@ fn network(f: &mut Frame, area: Rect, net: &Net, h: &History, t: &Theme) {
                 '▲',
             ),
         ] {
-            let (samples, max) =
-                draw::autoscale(samples, draw::visible_samples(graph_width, t), 1.0);
+            let label = match history.back() {
+                Some(current) => format!("{arrow} {}/s", compact_bytes(*current as u64)),
+                None => format!("{arrow} n/a"),
+            };
+            let (samples, _) = draw::autoscale(history, draw::visible_samples(graph_width, t), 1.0);
             draw::graph(f.buffer_mut(), area, &samples, grad, inverted, t);
-            graph_label(
-                f,
-                area,
-                format!("{arrow} {}/s", compact_bytes(max as u64)),
-                t,
-            );
+            graph_label(f, area, label, t);
         }
     }
 }
@@ -313,7 +310,7 @@ fn storage(f: &mut Frame, area: Rect, disk: &Disk, t: &Theme) {
         .iter()
         .take(usize::from(inner.height - row))
     {
-        let used = fs.total_bytes.saturating_sub(fs.avail_bytes);
+        let used = fs.used_bytes;
         let prefix = format!("{} ", fs.mount);
         let suffix = format!(" {}/{}", compact_bytes(used), compact_bytes(fs.total_bytes));
         let prefix_width = Line::raw(prefix.as_str())
@@ -414,14 +411,24 @@ fn thermals(f: &mut Frame, area: Rect, th: &Thermal, alerts: &[&Alert], t: &Them
     }
     sensors.sort_by(|a, b| b.temp_c.total_cmp(&a.temp_c));
     let mut lines = Vec::new();
-    if let Some(hottest) = sensors.first() {
-        lines.push(Line::from(vec![
+    let mut first = if let Some(hottest) = sensors.first() {
+        Line::from(vec![
             Span::styled(format!("hottest {} ", hottest.name), t.main()),
             temperature(hottest.temp_c, th, t),
-        ]));
+        ])
     } else {
-        lines.push(Line::styled("sensors n/a", t.inactive()));
+        Line::styled("sensors n/a", t.inactive())
+    };
+    if !th.unreadable_sensors.is_empty() {
+        let unreadable = Span::styled(
+            format!(" · {} unreadable", th.unreadable_sensors.len()),
+            t.inactive(),
+        );
+        if first.width() + unreadable.width() <= usize::from(inner.width) {
+            first.spans.push(unreadable);
+        }
     }
+    lines.push(first);
     let mut selected = Line::default();
     for sensor in sensors.iter().skip(1).filter(|s| {
         matches!(s.name.as_str(), "TGPU" | "TSOC" | "mlx5 asic") || s.name.starts_with("nvme")
@@ -448,7 +455,7 @@ fn thermals(f: &mut Frame, area: Rect, th: &Thermal, alerts: &[&Alert], t: &Them
     } else {
         th.fans_rpm
             .iter()
-            .map(u32::to_string)
+            .map(|rpm| fan_rpm(*rpm))
             .collect::<Vec<_>>()
             .join("/")
     };
@@ -535,6 +542,7 @@ mod tests {
                 mount: "/".into(),
                 total_bytes: 100,
                 avail_bytes: 50,
+                used_bytes: 40,
             }],
             io_pressure_some_avg10: Val::Ok(1.2),
         }
@@ -562,6 +570,7 @@ mod tests {
             ],
             fans_rpm: vec![1200],
             power_rails: Vec::new(),
+            unreadable_sensors: Vec::new(),
             critical_c: Val::Ok(105.0),
             level: Level::Ok,
         }
@@ -581,8 +590,8 @@ mod tests {
     fn fabric_graph_keeps_both_up_links_and_peer_before_down_links() {
         let mut terminal = Terminal::new(TestBackend::new(90, STRIP_HEIGHT)).unwrap();
         let h = History {
-            fabric_rx_bytes_per_s: [1.0, 8.0, 2.0, 10.0].into(),
-            fabric_tx_bytes_per_s: [2.0, 4.0, 8.0, 10.0].into(),
+            fabric_rx_bytes_per_s: [5.0, 900.0, 12.0].into(),
+            fabric_tx_bytes_per_s: [7.0, 800.0, 34.0].into(),
             ..History::default()
         };
         terminal
@@ -604,6 +613,10 @@ mod tests {
         assert!(rendered.contains("cx1 200G"));
         assert!(rendered.contains("peer peer"));
         assert!(rendered.find("peer peer").unwrap() < rendered.find("down:").unwrap());
+        assert!(rendered.contains("▼ 12B/s"));
+        assert!(rendered.contains("▲ 34B/s"));
+        assert!(!rendered.contains("900B/s"));
+        assert!(!rendered.contains("800B/s"));
         assert!(
             rendered
                 .chars()
@@ -625,7 +638,7 @@ mod tests {
             }],
         };
         let h = History {
-            net_bytes_per_s: [2.0, 4.0, 8.0, 10.0].into(),
+            net_bytes_per_s: [5.0, 900.0, 12.0].into(),
             ..History::default()
         };
         let mut terminal = Terminal::new(TestBackend::new(90, STRIP_HEIGHT)).unwrap();
@@ -634,11 +647,44 @@ mod tests {
             .unwrap();
         let rendered = text(&terminal);
         assert!(rendered.contains("eth0"));
+        assert!(rendered.contains("▼ 12B/s"));
+        assert!(!rendered.contains("900B/s"));
         assert!(
             rendered
                 .chars()
                 .any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
         );
+    }
+
+    #[test]
+    fn network_graph_labels_distinguish_missing_history_from_zero() {
+        for has_links in [false, true] {
+            let mut n = net();
+            if !has_links {
+                n.links.clear();
+            }
+            for sampled in [false, true] {
+                let mut h = History::default();
+                if sampled {
+                    h.net_bytes_per_s.push_back(0.0);
+                    h.fabric_rx_bytes_per_s.push_back(0.0);
+                    h.fabric_tx_bytes_per_s.push_back(0.0);
+                }
+                let mut terminal = Terminal::new(TestBackend::new(70, STRIP_HEIGHT)).unwrap();
+                terminal
+                    .draw(|f| network(f, f.area(), &n, &h, &Theme::off()))
+                    .unwrap();
+                let rendered = text(&terminal);
+                let expected = if sampled { "0B/s" } else { "n/a" };
+                assert!(rendered.contains(&format!("▼ {expected}")), "{rendered}");
+                if has_links {
+                    assert!(rendered.contains(&format!("▲ {expected}")), "{rendered}");
+                }
+                if !sampled {
+                    assert!(!rendered.contains("0B/s"), "{rendered}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -660,6 +706,7 @@ mod tests {
             .unwrap();
         let rendered = text(&terminal);
         assert!(rendered.contains('■'));
+        assert!(rendered.contains("40B/100B"));
         assert!(rendered.contains("SMART needs root"));
         assert!(rendered.contains("io PSI 1.2%"));
         assert_eq!(rendered.matches("mlx5 asic").count(), 1);
@@ -801,6 +848,35 @@ mod tests {
         let rows = network_lines(&n, 27, 4, &Theme::off());
         assert_eq!(rows[0].to_string(), "enP2p1s0f0np0 ▼218M ▲231M");
         assert!(rows[2].to_string().contains("peer peer"));
+    }
+
+    #[test]
+    fn thermal_unreadable_count_only_appears_when_the_first_line_fits() {
+        for readable in [false, true] {
+            let mut th = thermal();
+            th.unreadable_sensors = vec!["mt7925_phy0".into()];
+            let expected = if readable {
+                "hottest mlx5 asic 64°C"
+            } else {
+                th.sensors.clear();
+                "sensors n/a"
+            };
+            let full = format!("{expected} · 1 unreadable");
+            let width = full.chars().count() as u16 + 2;
+            for (width, fits) in [(width, true), (width - 1, false)] {
+                let mut terminal = Terminal::new(TestBackend::new(width, 6)).unwrap();
+                terminal
+                    .draw(|f| thermals(f, f.area(), &th, &[], &Theme::off()))
+                    .unwrap();
+                let buffer = terminal.backend().buffer();
+                let first: String = (0..width).map(|x| buffer[(x, 1)].symbol()).collect();
+                assert!(first.contains(expected), "{first}");
+                assert_eq!(first.contains(" · 1 unreadable"), fits, "{first}");
+                if !fits {
+                    assert!(!first.contains("unreadable"), "{first}");
+                }
+            }
+        }
     }
 
     #[test]
