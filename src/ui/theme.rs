@@ -358,7 +358,7 @@ impl Theme {
             gradients[Grad::Upload as usize][100],
             gradients[Grad::Download as usize][100],
             gradients[Grad::Cached as usize][100],
-            paint.hi,
+            paint.graph_text,
             paint.meter_bg,
         ];
         let segments = std::array::from_fn(|i| {
@@ -632,6 +632,21 @@ mod tests {
                     t.grad(Grad::Process, f64::from(pct)),
                     t.grad(Grad::Cpu, f64::from(pct))
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn residual_fallback_uses_neutral_graph_text_in_every_color_mode() {
+        for mode in [
+            ColorMode::Truecolor,
+            ColorMode::Indexed256,
+            ColorMode::Ansi16,
+            ColorMode::Off,
+        ] {
+            for (name, source) in std::iter::once(&("Default", "")).chain(BUNDLED.iter()) {
+                let t = Theme::resolved(name, source, mode, GraphSymbol::Braille, false);
+                assert_eq!(t.seg(Seg::Unaccounted), t.graph_text(), "{name} {mode:?}");
             }
         }
     }

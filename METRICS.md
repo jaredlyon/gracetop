@@ -74,8 +74,6 @@ are exact: `>` and `<` are strict; `>=` is inclusive.
 | Process warning / `loading copy?` | Known GPU bytes > 0 AND RssAnon > fraction × GPU bytes AND RssAnon > byte threshold | `double_copy_frac = 0.25`, `double_copy_min_bytes = 4294967296` (4 GiB) |
 | Thermal critical | Hottest collected sensor >= lowest critical trip − 5 °C | Fixed; no config key |
 | Thermal warning | Otherwise hottest >= lowest critical trip − 15 °C | Fixed; no config key |
-| Ledger residual warning color only | absolute signed unaccounted > MemTotal/20 (5%) | Fixed; no alert or `memory.level` change |
-| CPU `pinned` count | Per-core busy >= 95% | Fixed; no alert |
 | SMART warning marker | critical_warning != 0 OR media_errors > 0 OR percentage_used >= 100 | Fixed; display marker, not an `alerts[]` entry |
 
 Only the first matching memory rule in the table is emitted per tick. No memory
@@ -97,7 +95,7 @@ or hardware fault. Likewise, “loading copy?” does not prove waste or a leak.
 
 Other collection settings: `interval_ms = 1000`, `engine_ports = []`,
 `engine_probe_timeout_ms = 200`, `engine_period_ms = 5000`. The default engine
-ports are 8000, 11434, 8080, 30000, and 8188. Thermal, pinned-core, SMART and
+ports are 8000, 11434, 8080, 30000, and 8188. Thermal, busy-core, SMART and
 residual thresholds are not configurable. Only `interval_ms` has explicit range
 validation in `Config::load`; other threshold values are accepted as supplied.
 
@@ -119,7 +117,7 @@ are rounded views.
 | `shm` | `memory.ledger.shm_bytes` | `B(Shmem)` | Missing input counts as zero. |
 | `kernel` | `memory.ledger.kernel_bytes` | Saturating sum of `B(SUnreclaim) + B(KernelStack) + B(ShadowCallStack) + B(PageTables) + B(SecPageTables) + B(Percpu)` | Each absent field counts as zero. Not every allocation owned by the kernel. |
 | `cache` | `memory.ledger.cache_bytes` | `sat_sub(sat_add(sat_add(B(Buffers), B(Cached)), B(SReclaimable)), B(Shmem))` | Missing fields count as zero. Equivalent to Buffers + Cached + SReclaimable − Shmem on ordinary inputs; subtraction floors at zero. Not all guaranteed reclaimable immediately. |
-| `unused` | `memory.ledger.free_bytes` | `B(MemFree)` | Missing input counts as zero. Already free host pages, not MemAvailable; the JSON key remains `free_bytes`. |
+| `unused` | `memory.ledger.free_bytes` | `B(MemFree)` | Missing input counts as zero. Already free host pages, not MemAvailable; the JSON key remains `free_bytes`. Legend label/value use the same readable text style as the other three legend cells, not the dark free-segment fill. |
 | `unaccounted` | `memory.ledger.unaccounted_bytes` | `MemTotal − known_GPU − anon − shm − kernel − cache − unused`, evaluated in signed wide arithmetic then stored as `i64`; unavailable GPU contributes no amount to subtraction | **Never clamped; can be negative.** Negative means overlap/inconsistent observations, not negative physical memory. Positive is not automatically “OS” or “CPU” memory. |
 
 The segments **plus signed unaccounted sum to MemTotal**. If GPU measurement is
@@ -133,6 +131,11 @@ The bar apportions integer cells by largest remainder over positive terms;
 negative unaccounted draws no cells. For a negative residual the positive terms
 exceed MemTotal and are rescaled to the bar width. The signed legend still shows
 the overlap; the bar is not proof that every segment is disjoint.
+
+The residual bar segment (`?`) and `?unaccounted` text use neutral theme
+inactive/graph-text styling, not an alert color. An absolute residual above
+MemTotal/20 (5%) makes the text bold; this alone creates no alert or
+`memory.level` change.
 
 On GB10, the CUDA allocations used here are **not included in process RSS,
 Shmem, or cgroup memory accounting** in the observed platform behavior. Reading
@@ -168,7 +171,7 @@ that device's process list and marks coverage incomplete.
 | `free ≥4M` amount (threshold varies with page size) | `memory.large_free_bytes` | `/proc/buddyinfo`: sum over every node/zone and orders >= 10 of `count[order] × page_size × 2^order`, bytes | Empty/malformed/incomplete orders or arithmetic overflow → `"not supported"`; read failure → I/O error text. |
 | `≥…` block size | `memory.large_block_bytes` | `sysconf(_SC_PAGESIZE) × 2^10` bytes (4 MiB for 4 KiB pages); displayed dynamically as `free ≥{size}` | Plain number; multiplication overflow → `0`. |
 | `session low` | `memory.lowest_available.bytes`, `memory.lowest_available.at_unix_ms` | Minimum successfully read MemAvailable since collector start; timestamp of the first sample reaching that minimum, milliseconds since Unix epoch | Whole object `"not supported"` until first valid reading. Retains an earlier minimum through read failures. Local HH:MM:SS when it fits, HH:MM at narrower widths (`n/a` on conversion failure); the optional low-water field can be omitted if space runs out. Replay uses the virtual sample clock. |
-| `swap used/total` | `memory.swap_used_bytes`, `memory.swap_total_bytes` | `B(SwapTotal) − B(SwapFree)` with saturating subtraction; total = `B(SwapTotal)` | Missing fields count as zero. Swap is never added to available or ledger free. |
+| `swap used/total` | `memory.swap_used_bytes`, `memory.swap_total_bytes` | `B(SwapTotal) − B(SwapFree)` with saturating subtraction; total = `B(SwapTotal)` | Missing fields count as zero. Swap is never added to available or ledger free. When used >0, the header tab is `PSI some …% full …% · swap {used}/{total} ▲{in} ▼{out}`, with compact binary occupancy values before the rates and no duplicate occupancy detail below. At zero used, the header remains `PSI some …% full …% · swap ▲{in} ▼{out}` and optional ` · swap {used}/{total}` detail remains width-dependent. The tab can still fall back to PSI alone when space is tight. |
 | `PSI some …%` | `memory.pressure.some_avg10` | `/proc/pressure/memory` `some avg10`, percent over the kernel's 10-second window | Missing/invalid/nonfinite/outside 0–100 → `"not supported"`; read failure → I/O error text. |
 | `full …%` | `memory.pressure.full_avg10` | Same file, `full avg10`, percent | Same as some. |
 | `swap in` / `out` | `memory.pressure.swap_in_bytes_per_s`, `memory.pressure.swap_out_bytes_per_s` | `/proc/vmstat` delta `pswpin` / `pswpout` × page size / dt, bytes/s | Missing counter → `"not supported"`; rate unavailable → `"warming up"`; file failure → I/O error text. |
@@ -240,15 +243,15 @@ with cluster meters.
 | `C{id}` | `cpu.cores[].id` | Numeric suffix of `cpuN` in `/proc/stat` | Missing/malformed core line omitted. |
 | Core kind (JSON, cluster label) | `cpu.cores[].kind`, `cpu.clusters[].kind` | `/sys/devices/system/cpu/cpu{id}/regs/identification/midr_el1`: `(MIDR >> 4) & 0xfff`; 0xd85 → X925; 0xd87 → A725; otherwise `part 0xNNN` | Missing/invalid MIDR → `cpu`. Core numbers are not used to infer kind. |
 | Per-core bar `%` | `cpu.cores[].busy_pct` | Same `/proc/stat` delta formula, per `cpuN` | `"warming up"` until valid delta. Five display cells round and clamp the known percent to 0–100. |
-| Core frequency (JSON-only) | `cpu.cores[].freq_mhz` | `/sys/devices/system/cpu/cpu{id}/cpufreq/cpuinfo_avg_freq`, integer kHz /1000; use `scaling_cur_freq` only when the average-frequency file is absent | Average-frequency read errors other than absence (including EAGAIN) → `"idle"` without falling back; malformed/overflowing contents → `"not supported"`. Fallback permission failure → `"needs root"`; absent/invalid/overflow → `"not supported"`; other fallback errors → I/O error text. The fallback is a requested frequency, not a measured average. |
+| Core frequency (JSON-only) | `cpu.cores[].freq_mhz` | `/sys/devices/system/cpu/cpu{id}/cpufreq/cpuinfo_avg_freq`, integer kHz /1000; use `scaling_cur_freq` only when the average-frequency file is absent | For either source, WouldBlock/EAGAIN, TimedOut or Interrupted → `"idle"`; PermissionDenied → `"needs root"`; other read errors → I/O error text. An absent fallback file or malformed/overflowing contents → `"not supported"`. Only absence of the average-frequency file selects fallback; other errors do not. The fallback is a requested frequency, not a measured average. |
 | `perf` / `eff` | `cpu.clusters[].perf` | True only for kind `X925` | False also includes generic/unknown kinds, not a verified efficiency-core classification. |
 | Cluster membership (JSON-only) | `cpu.clusters[].core_ids` | IDs grouped by identical core kind | Empty core discovery → empty clusters. Clusters ordered perf first, then kind alphabetically. |
 | Cluster `%` | `cpu.clusters[].busy_pct` | Arithmetic mean of member busy percentages that are available | No known members → `"warming up"`. Not sum of core percentages. |
-| Cluster `avg … MHz` | `cpu.clusters[].avg_freq_mhz` | Integer arithmetic mean of available member `freq_mhz` values only, excluding idle/unavailable cores | None → `"idle"` if any member reports idle, otherwise `"not supported"` in JSON. TUI shows `avg idle` whenever a nonempty cluster has no available frequencies. On kernels without `cpuinfo_avg_freq`, the mean includes requested-frequency fallbacks. |
+| Cluster `avg … MHz` | `cpu.clusters[].avg_freq_mhz` | Integer arithmetic mean of available member `freq_mhz` values only, excluding idle/unavailable cores | No measured members → `"idle"` only when every member reason is `"idle"`; otherwise retains the first non-idle reason. TUI shows `avg idle` for the idle reason, `avg n/a` otherwise. On kernels without `cpuinfo_avg_freq`, the mean includes requested-frequency fallbacks. |
 | Measured-core count / `(n/m)` | `cpu.clusters[].freq_cores` | Number of members with available `freq_mhz`; denominator is `core_ids.len()` | Zero if no member frequency is available. A partial cluster displays `avg N (n/m) / max M MHz`; a fully measured cluster omits the count. When the line is too narrow, `/ max M` is dropped first (`avg N (n/m) MHz`). Includes requested-frequency fallbacks when the average-frequency file is absent. |
 | Cluster `max … MHz` | `cpu.clusters[].max_freq_mhz` | Maximum successfully read `cpuinfo_max_freq` /1000 across members | None → `"not supported"`. Not the fastest currently observed member. |
 | `load` 1 / 5 / 15 minutes | `cpu.load_avg[0]`, `[1]`, `[2]` | First three `/proc/loadavg` numbers | Each missing/invalid/nonfinite/negative value defaults to `0`. Runnable/uninterruptible task load, not percent and not normalized by CPU count. |
-| `pinned` | `cpu.pinned_cores` | Number of cores whose known busy percent >=95 | Unknown busy values not counted; failed `/proc/stat` yields `0` and empty core/cluster arrays. Not a CPU-affinity count. |
+| `busy≥95% n` (bottom tab, only when n >0) | `cpu.pinned_cores` | Number of cores whose known busy percent >=95 | Unknown busy values not counted; failed `/proc/stat` yields `0` and empty core/cluster arrays. Not a CPU-affinity count; JSON key is unchanged. |
 
 Guest and guest_nice are not added again: Linux includes them in user/nice.
 Iowait is included in total but not busy. CPU busy is scheduler time, not work
@@ -280,10 +283,14 @@ netdev-only zero to conclude the fabric is idle. Counter rates are local
 interface observations, not application payload goodput. Other-interface totals
 can count tunnel traffic alongside underlying traffic.
 
-The NET text shows both `rdma` and `eth` RX/TX rates at inner widths ≥44 cells.
-Narrower views select RDMA independently for RX and TX when known, otherwise
-netdev. Source labels identify mixed directions; a shared label can be dropped
-when space is tight. Rows can expand onto two lines when height permits.
+The NET text shows both `rdma` and `eth` RX/TX rates at inner widths ≥44 cells
+when they fit. Narrower views select RDMA independently for RX and TX when
+known, otherwise netdev. Rows can expand onto two lines when height permits.
+An overwide link line drops its trailing `rdma`/`eth` source words before
+falling back to dropping nominal speed; fitting dual-domain lines are unchanged.
+When active (up) links or interfaces are omitted for lack of rows, the last
+visible line ends with ` +N more` (N omitted active interfaces; down ports are
+not counted) if it fits; otherwise that line is replaced by `+N more`.
 JSON retains both domains regardless of the selected text or graph view.
 
 Graph labels `▼ …/s` and `▲ …/s` show the newest retained fabric RX/TX history
@@ -331,10 +338,21 @@ fields. It is not a complete drive-health assessment or a failure prediction.
 
 ## Thermal
 
+Readable thermal-zone `temp` and hwmon `temp{n}_input` temperatures are polled
+each sampler tick; NVMe temperatures have no separate slower polling interval.
+A failed or unparsable temperature read backs off by path for 60 seconds
+(`FAILED_SENSOR_RETRY_MS = 60_000`), keeping its sensor name in
+`thermal.unreadable_sensors` during backoff. The next successful read clears
+that failure entry. Within each tick, reads whose path starts with
+`/sys/class/hwmon/` and ends with `_input` share a memoized result, including
+errors: thermal and disk collection therefore read a shared NVMe temperature
+path at most once that tick. The memo is discarded before the next tick;
+other paths pass through unchanged.
+
 | Shown name | JSON path | Exact source / formula / units | Missing behavior / limits |
 | --- | --- | --- | --- |
 | `hottest`, TGPU, TSOC, `nvme …`, `mlx5 asic`; full overlay sensor list | `thermal.sensors[].name`, `.temp_c` | Thermal zones `/sys/class/thermal/{thermal_zone*}/temp` /1000 °C; name = last dot-separated part of `device/path`, fallback `type`. Also `/sys/class/hwmon/{hwmon}/temp{n}_input` /1000, name = hwmon `name` plus lowercase `temp{n}_label` if present | Unreadable/invalid temperatures are excluded from this array and named separately in `unreadable_sensors`. hwmon names starting `acpitz` skipped to avoid duplicate zones. Empty array → “sensors n/a”. Sorted hottest first, name breaks ties. Hottest means hottest readable sensor, not full sensor coverage. Not fixed hwmon indices. |
-| ` · n unreadable`; overlay `unreadable …` | `thermal.unreadable_sensors[]` | Sorted, deduplicated names of discovered sensors with readable names but failed/invalid temperature reads; same naming rules as readable sensors | Empty if none found; not a count of undiscovered hardware. The count is appended only to the first thermal-panel line (`hottest` or `sensors n/a`) when it fits; the overlay lists one `unreadable {name}` row per sensor after readable sensors. |
+| ` · n unreadable` / ` · n n/a`; overlay `unreadable …` | `thermal.unreadable_sensors[]` | Sorted, deduplicated names of discovered sensors with readable names but failed/invalid temperature reads; same naming rules as readable sensors | Empty if none found; not a count of undiscovered hardware. The count is appended to the fan line, never the hottest line: ` · n unreadable` if it fits the inner width, otherwise ` · n n/a` if that fits, otherwise omitted. The suffix uses inactive styling. The overlay lists one `unreadable {name}` row per sensor after readable sensors. |
 | `fan … rpm`, overlay `fan1`, `fan2`, … | `thermal.fans_rpm[]` | `/sys/class/hwmon/{hwmon}/fan{n}_input`, unsigned RPM (except skipped acpitz hwmons) | Unreadable/invalid fans omitted; empty list shown as n/a. Displayed with a trailing `?` (e.g. `fan 2? rpm`) when 1–99 RPM: no spinning fan turns that slowly and a stopped one reads 0. JSON keeps the raw value. Overlay numbering is collection order, not hardware connector identity. |
 | Labelled power `… W` (GPU panel and overlay) | `thermal.power_rails[].name`, `.watts` | `/sys/class/hwmon/{hwmon}/power{n}_input`, fallback `power{n}_average`, microwatts /1,000,000; label `power{n}_label`, fallback `{hwmon name} power{n}` | Missing/invalid values omitted. All `acpi_fan` power channels are excluded: their ACPI fan-state rating is not a system power reading. The optional `spbm` (spark_hwmon) driver contributes only `sys_total`, `soc_pkg`, `dc_input`, named by those labels, and drops readings ≥4294967295000 µW (invalid sentinel). Other hwmon power channels are unchanged. No accepted rails → empty array and no GPU-panel rail line; scope follows label, not necessarily whole system. Input/average semantics belong to driver. |
 | `critical …°C` | `thermal.critical_c` | Minimum `/sys/class/thermal/{thermal_zone*}/trip_point_{n}_temp` /1000 among entries whose corresponding `_type` is `critical` | None → `"not supported"`; not a hardcoded 104.8 °C. |
@@ -398,10 +416,11 @@ timed-out or budget-interrupted lookups are not cached and retry on the next pro
 A lookup failure never triggers the port's timeout backoff, so it does not remove
 an otherwise detected engine.
 
-Prometheus rows reserve `run`/`wait` and KV space before assigning model space.
-Long models end in `…`; the model is omitted when fewer than eight columns
-remain after those reservations. The generation `tok/s` mini graph and rate fit
-beside the reserved stats and model when space permits; container text is last.
+Prometheus engine rows allocate space in this priority order: `kind:port`,
+`run`/`wait`, KV, `[container]`, model, then generation `tok/s` graph and rate.
+Container names longer than 12 characters are shortened to at most 12 including
+`…`; the brackets are additional. Long models end in `…`; the model is omitted
+when fewer than eight columns remain after higher-priority reservations.
 Ollama's loaded-model rows and ComfyUI's layout are unchanged.
 
 ### Exact Prometheus metric names
@@ -446,6 +465,14 @@ In this table `P` means `processes[]`.
 | Container ID/name in `NAME` | `P.container.id`, `P.container.name` | `/proc/{pid}/cgroup` 64-hex ID after docker-, /docker/, cri-containerd-, or /libpod-; ID displayed as first 12 chars. Name = Docker socket `/containers/json` matching `Id`, first `Names` entry without leading slash | Whole container `null` if no ID; name `null` on missing/malformed/inaccessible Docker response; ID remains. |
 | Engine suffix | `P.engine` | Case-insensitive name / first three cmdline elements for NVML-associated processes, or container name for any process: vllm, ollama, llama-server/llama.cpp/llama_cpp, sglang, trtllm/tensorrt_llm/tensorrt-llm, comfyui | `null` without match. Name heuristic, not evidence the endpoint is serving. |
 | `HINT` | `P.hints[]` | `loading copy?` when the double-copy rule matches | Empty if rule does not match/measurements unknown. Not proof the copy is unnecessary. |
+
+The TUI's NAME base uses the first space-delimited token of `P.cmd` (argv0)
+instead of `P.name` only when the latter is exactly 15 characters and argv0
+starts with it, recovering kernel-truncated comm names. Engine/container
+suffixes are appended to that base before clipping. NAME and USER overflow
+with a trailing `…` filling their column, rather than silent clipping; if the
+NAME base ends in a digit, NAME preserves its last three characters after the
+ellipsis instead (for example `VLLM::W…TP0`). JSON name/user values are unchanged.
 
 **Container names require existing access to `/var/run/docker.sock`.** gracetop
 does not request permissions or elevate. Names refresh no more often than every
@@ -547,7 +574,6 @@ recorded here rather than presenting intended behavior as shipped:
   reason bits. The actual predicate is no slowdown-mask bit, as documented.
 - The design mentions SM/graphics clocks and an energy accumulator; only SM
   clocks are collected, and energy is exposed in JSON but not rendered.
-- The design describes cores pinned at 100%; code counts cores at >=95% busy.
 - The design allows ARP or LLDP for peer discovery; code uses ARP and `/etc/hosts`
   only. `NetLink.errors` comments mention RDMA errors; code sums only netdev
   rx_errors and tx_errors.

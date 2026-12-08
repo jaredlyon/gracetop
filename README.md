@@ -53,12 +53,14 @@ One screen also shows GPU utilization/clocks/power and throttle observations,
 MIDR-identified CPU clusters, CX7 throughput, disk/filesystem usage, thermals,
 inference engines and processes sorted by RSS + GPU allocation. The NET box
 shows RDMA and netdev (`eth`) rates separately when wide enough; narrower views
-prefer RDMA per direction, falling back to netdev, with source labels when space
-permits. JSON exposes both counter domains independently.
+prefer RDMA per direction, falling back to netdev. Tight link lines drop source
+labels before nominal speed; `+N more` marks interface lines omitted for lack
+of rows. JSON exposes both counter domains independently.
 No root required. Missing NVML does not disable the host panels.
 
 The CPU box separates the X925/A725 groups with a blank line when space permits,
-and uses at least two remaining rows for a total-CPU history graph. Process CPU%
+and uses at least two remaining rows for a total-CPU history graph. Its
+`busy≥95%` tab counts heavily busy cores, not CPU affinity. Process CPU%
 and mini graphs default to a share of the whole CPU: per-core usage divided by
 the online core count. Use `--proc-per-core` or `proc_per_core = true` in config
 for top-style per-core percentages (one busy core = 100%). JSON

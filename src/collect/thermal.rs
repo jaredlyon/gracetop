@@ -1,22 +1,33 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::model::{Alert, Level, PowerRail, Sensor, Thermal, Val};
 use crate::source::Host;
 
 use super::Ctx;
 
-pub struct ThermalCollector;
+const FAILED_SENSOR_RETRY_MS: u64 = 60_000;
+
+pub struct ThermalCollector {
+    failed: HashMap<String, (u64, String)>,
+}
 
 impl ThermalCollector {
     pub fn new() -> Self {
-        Self
+        Self {
+            failed: HashMap::new(),
+        }
     }
 
-    pub fn sample(&mut self, host: &dyn Host, _ctx: &Ctx) -> (Thermal, Vec<Alert>) {
+    pub fn sample(&mut self, host: &dyn Host, ctx: &Ctx) -> (Thermal, Vec<Alert>) {
         let mut sensors = Vec::new();
         let mut fans_rpm = Vec::new();
         let mut power_rails = Vec::new();
-        let mut unreadable_sensors = BTreeSet::new();
+        let mut unreadable_sensors: BTreeSet<_> = self
+            .failed
+            .values()
+            .filter(|(retry_at, _)| ctx.now_unix_ms < *retry_at)
+            .map(|(_, name)| name.clone())
+            .collect();
         let mut critical: Option<f64> = None;
         for zone in host.list("/sys/class/thermal").unwrap_or_default() {
             if !zone.starts_with("thermal_zone") {
@@ -35,7 +46,9 @@ impl ThermalCollector {
                 })
                 .or_else(|| text(host, &format!("{base}/type")));
             if let Some(name) = name {
-                if let Some(temp_c) = scaled(host, &format!("{base}/temp"), 1000.0) {
+                if let Some(temp_c) =
+                    self.temperature(host, &format!("{base}/temp"), &name, ctx.now_unix_ms)
+                {
                     sensors.push(Sensor { name, temp_c });
                 } else {
                     unreadable_sensors.insert(name);
@@ -69,7 +82,12 @@ impl ThermalCollector {
                     let label = text(host, &format!("{base}/{stem}_label"));
                     let sensor_name = label
                         .map_or_else(|| name.clone(), |l| format!("{name} {}", l.to_lowercase()));
-                    if let Some(temp_c) = scaled(host, &format!("{base}/{file}"), 1000.0) {
+                    if let Some(temp_c) = self.temperature(
+                        host,
+                        &format!("{base}/{file}"),
+                        &sensor_name,
+                        ctx.now_unix_ms,
+                    ) {
                         sensors.push(Sensor {
                             name: sensor_name,
                             temp_c,
@@ -145,6 +163,35 @@ impl ThermalCollector {
             alerts,
         )
     }
+
+    fn temperature(
+        &mut self,
+        host: &dyn Host,
+        path: &str,
+        name: &str,
+        now_unix_ms: u64,
+    ) -> Option<f64> {
+        if self
+            .failed
+            .get(path)
+            .is_some_and(|(retry_at, _)| now_unix_ms < *retry_at)
+        {
+            return None;
+        }
+        let temp = scaled(host, path, 1000.0);
+        if temp.is_some() {
+            self.failed.remove(path);
+        } else {
+            self.failed.insert(
+                path.to_owned(),
+                (
+                    now_unix_ms.saturating_add(FAILED_SENSOR_RETRY_MS),
+                    name.to_owned(),
+                ),
+            );
+        }
+        temp
+    }
 }
 
 impl Default for ThermalCollector {
@@ -174,7 +221,107 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::source::fixture::{FixtureHost, FixtureMeta};
-    use std::{fs, path::Path};
+    use std::{cell::Cell, fs, io, path::Path, time::Duration};
+
+    struct FailingTemperatures {
+        reads: Cell<usize>,
+        recovered: Cell<bool>,
+    }
+
+    impl Host for FailingTemperatures {
+        fn read(&self, path: &str) -> io::Result<String> {
+            match path {
+                "/sys/class/thermal/thermal_zone0/type" => Ok("TSOC".into()),
+                "/sys/class/hwmon/hwmon0/name" => Ok("mt7925_phy0".into()),
+                "/sys/class/thermal/thermal_zone0/temp" | "/sys/class/hwmon/hwmon0/temp1_input" => {
+                    self.reads.set(self.reads.get() + 1);
+                    if self.recovered.get() {
+                        Ok("45000".into())
+                    } else if path.ends_with("/temp") {
+                        Ok("invalid".into())
+                    } else {
+                        Err(io::ErrorKind::Other.into())
+                    }
+                }
+                _ => Err(io::ErrorKind::NotFound.into()),
+            }
+        }
+        fn list(&self, path: &str) -> io::Result<Vec<String>> {
+            Ok(match path {
+                "/sys/class/thermal" => vec!["thermal_zone0".into()],
+                "/sys/class/hwmon" => vec!["hwmon0".into()],
+                "/sys/class/hwmon/hwmon0" => vec!["temp1_input".into()],
+                _ => Vec::new(),
+            })
+        }
+        fn read_link(&self, _: &str) -> io::Result<String> {
+            Err(io::ErrorKind::NotFound.into())
+        }
+        fn statvfs(&self, _: &str) -> io::Result<crate::source::FsStat> {
+            Err(io::ErrorKind::NotFound.into())
+        }
+        fn http_get(&self, _: u16, _: &str, _: Duration) -> io::Result<String> {
+            Err(io::ErrorKind::NotFound.into())
+        }
+        fn docker_get(&self, _: &str) -> io::Result<String> {
+            Err(io::ErrorKind::NotFound.into())
+        }
+        fn nvme_smart(&self, _: &str) -> io::Result<crate::model::Smart> {
+            Err(io::ErrorKind::NotFound.into())
+        }
+        fn euid(&self) -> u32 {
+            1000
+        }
+        fn page_size(&self) -> u64 {
+            4096
+        }
+        fn clock_ticks(&self) -> u64 {
+            100
+        }
+    }
+
+    #[test]
+    fn failed_temperatures_back_off_for_a_minute_and_recover() {
+        let host = FailingTemperatures {
+            reads: Cell::new(0),
+            recovered: Cell::new(false),
+        };
+        let cfg = Config::default();
+        let mut ctx = Ctx {
+            now_unix_ms: 0,
+            dt_secs: None,
+            cfg: &cfg,
+        };
+        let mut collector = ThermalCollector::new();
+        let expected_names = vec!["TSOC", "mt7925_phy0"];
+        let (thermal, _) = collector.sample(&host, &ctx);
+        assert_eq!(thermal.unreadable_sensors, expected_names);
+        assert!(thermal.sensors.is_empty());
+        assert_eq!(host.reads.get(), 2);
+        host.recovered.set(true);
+        for now in [5_000, 59_999] {
+            ctx.now_unix_ms = now;
+            let (thermal, _) = collector.sample(&host, &ctx);
+            assert_eq!(thermal.unreadable_sensors, expected_names);
+            assert!(thermal.sensors.is_empty());
+            assert_eq!(host.reads.get(), 2);
+        }
+        ctx.now_unix_ms = 60_000;
+        let (thermal, _) = collector.sample(&host, &ctx);
+        assert!(thermal.unreadable_sensors.is_empty());
+        assert_eq!(host.reads.get(), 4);
+        assert_eq!(
+            thermal
+                .sensors
+                .iter()
+                .map(|s| (s.name.as_str(), s.temp_c))
+                .collect::<Vec<_>>(),
+            vec![("TSOC", 45.0), ("mt7925_phy0", 45.0)]
+        );
+        ctx.now_unix_ms += 1;
+        collector.sample(&host, &ctx);
+        assert_eq!(host.reads.get(), 6);
+    }
 
     fn put(root: &Path, path: &str, text: &str) {
         let path = root.join("root").join(path.trim_start_matches('/'));

@@ -113,6 +113,19 @@ pub fn engines(f: &mut Frame, area: Rect, e: &[Engine], h: &History, t: &Theme) 
         if legacy && show_run {
             available -= run_width;
         }
+        let container = engine.container.as_deref().map(|container| {
+            if container.chars().count() > 12 {
+                format!("  [{container:.11}…]")
+            } else {
+                format!("  [{container}]")
+            }
+        });
+        let show_container = container
+            .as_ref()
+            .is_some_and(|text| Line::from(text.as_str()).width() <= available);
+        if show_container {
+            available -= Line::from(container.as_deref().unwrap()).width();
+        }
         let model = engine
             .model
             .as_deref()
@@ -164,6 +177,9 @@ pub fn engines(f: &mut Frame, area: Rect, e: &[Engine], h: &History, t: &Theme) 
         if show_run {
             engine_piece(f, row, &mut x, run, t.main());
         }
+        if show_container {
+            engine_piece(f, row, &mut x, container.unwrap(), t.main());
+        }
         if !show_rate {
             continue;
         }
@@ -182,9 +198,6 @@ pub fn engines(f: &mut Frame, area: Rect, e: &[Engine], h: &History, t: &Theme) 
         );
         x += 16;
         engine_piece(f, row, &mut x, rate, t.main());
-        if let Some(container) = &engine.container {
-            engine_piece(f, row, &mut x, format!("  [{container}]"), t.main());
-        }
     }
 }
 
@@ -236,6 +249,43 @@ fn cpu_sample(value: f64) -> f64 {
         0.05
     } else {
         value.min(1.0)
+    }
+}
+
+fn process_base_name(process: &Process) -> &str {
+    if process.name.chars().count() == 15 {
+        let argv0 = process
+            .cmd
+            .split_once(' ')
+            .map_or(process.cmd.as_str(), |(name, _)| name);
+        if argv0.starts_with(&process.name) {
+            return argv0;
+        }
+    }
+    &process.name
+}
+
+fn identity_cell(f: &mut Frame, cell: Rect, text: &str, tail: &str, style: Style) {
+    if Line::from(text).width() <= usize::from(cell.width) {
+        f.render_widget(Paragraph::new(text).style(style), cell);
+    } else if cell.width > 0 {
+        let tail_width = Line::from(tail).width();
+        let tail = if tail_width < usize::from(cell.width) {
+            tail
+        } else {
+            ""
+        };
+        let suffix = format!("…{tail}");
+        let suffix_width = Line::from(suffix.as_str()).width() as u16;
+        let head_width = cell.width - suffix_width;
+        f.render_widget(
+            Paragraph::new(text).style(style),
+            Rect::new(cell.x, cell.y, head_width, 1),
+        );
+        f.render_widget(
+            Paragraph::new(suffix).style(style),
+            Rect::new(cell.x + head_width, cell.y, suffix_width, 1),
+        );
     }
 }
 
@@ -409,9 +459,16 @@ pub fn processes(
     for (i, process) in rows.iter().enumerate() {
         let base = t.fade(i as f64 / fade_denominator * 0.6);
         let y = inner.y + 1 + i as u16;
-        let mut name = process.name.clone();
+        let base_name = process_base_name(process);
+        let rank = if base_name.ends_with(|c: char| c.is_ascii_digit()) {
+            let start = base_name.char_indices().rev().nth(2).map_or(0, |(i, _)| i);
+            &base_name[start..]
+        } else {
+            ""
+        };
+        let mut name = base_name.to_owned();
         if let Some(engine) = &process.engine
-            && !process.name.to_lowercase().contains(engine)
+            && !base_name.to_lowercase().contains(engine)
         {
             name.push_str(&format!(" {engine}"));
         }
@@ -488,6 +545,14 @@ pub fn processes(
                     samples
                 };
                 mini_graph(f.buffer_mut(), cell, samples, Grad::Process, t);
+            } else if index == 1 || index == 2 {
+                let tail = if index == 2 && Line::from(base_name).width() > usize::from(cell.width)
+                {
+                    rank
+                } else {
+                    ""
+                };
+                identity_cell(f, cell, &text, tail, style);
             } else {
                 f.render_widget(Paragraph::new(text).style(style), cell);
             }
@@ -600,6 +665,92 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn process_identity_clipping_marks_user_and_preserves_worker_rank() {
+        let mut p = process(7, "VLLM::Worker_TP", None, Val::Ok(0.0), 0);
+        p.cmd = "VLLM::Worker_TP0 --worker".into();
+        p.user = "curran-neptuneops".into();
+        p.engine = Some("vllm".into());
+        p.container = Some(Container {
+            id: "abcdef".into(),
+            name: Some("qbench-flash".into()),
+        });
+        for (width, name) in [(101, "VLLM::W…TP0"), (112, "VLLM::Worker_TP0 [qbe…")] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 5)).unwrap();
+            terminal
+                .draw(|f| {
+                    processes(
+                        f,
+                        f.area(),
+                        std::slice::from_ref(&p),
+                        &ProcView::default(),
+                        &History::default(),
+                        &[],
+                        20,
+                        &Theme::off(),
+                    )
+                })
+                .unwrap();
+            let rendered = row(terminal.backend().buffer(), 2);
+            assert!(rendered.contains(name), "{rendered}");
+            assert!(rendered.contains("curran-n…"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn process_base_name_only_expands_matching_truncated_comm() {
+        let mut p = process(7, "VLLM::Worker_TP", None, Val::Ok(0.0), 0);
+        for (cmd, expected) in [
+            ("VLLM::Worker_TP1 --worker", "VLLM::Worker_TP1"),
+            ("/bin/python worker.py", "VLLM::Worker_TP"),
+            ("", "VLLM::Worker_TP"),
+        ] {
+            p.cmd = cmd.into();
+            assert_eq!(process_base_name(&p), expected);
+        }
+        p.name = "worker".into();
+        p.cmd = "worker-longer --flag".into();
+        assert_eq!(process_base_name(&p), "worker");
+    }
+
+    #[test]
+    fn identity_clipping_handles_wide_text_and_tiny_columns() {
+        for (text, tail, width, expected) in [
+            (
+                "VLLM::Worker_TP0 vllm [vllm_node]",
+                "TP0",
+                11,
+                "VLLM::W…TP0",
+            ),
+            ("界界界worker", "", 5, "界界…"),
+            ("worker_TP1 [container]", "TP1", 4, "…TP1"),
+            ("worker_TP1", "TP1", 2, "w…"),
+            ("worker", "", 1, "…"),
+            ("worker", "", 0, ""),
+            ("worker", "", 6, "worker"),
+        ] {
+            let mut terminal = Terminal::new(TestBackend::new(30, 1)).unwrap();
+            terminal
+                .draw(|f| {
+                    identity_cell(
+                        f,
+                        Rect::new(0, 0, width, 1),
+                        text,
+                        tail,
+                        Theme::off().main(),
+                    )
+                })
+                .unwrap();
+            let rendered: String = (0..width)
+                .filter_map(|x| {
+                    let symbol = terminal.backend().buffer()[(x, 0)].symbol();
+                    (symbol != " ").then_some(symbol)
+                })
+                .collect();
+            assert_eq!(rendered, expected);
         }
     }
 
@@ -892,13 +1043,45 @@ mod tests {
     }
 
     #[test]
+    fn engine_container_is_reserved_before_long_models_and_token_rate() {
+        let mut e = engine("vllm");
+        e.model = Some("local-inference-lab/Qwen3.8-Flash-Next-NVFP4".into());
+        for (container, expected, rate) in [
+            ("vllm_node", "[vllm_node]", true),
+            ("long-container-name", "[long-contai…]", false),
+        ] {
+            e.container = Some(container.into());
+            let mut terminal = Terminal::new(TestBackend::new(92, 3)).unwrap();
+            terminal
+                .draw(|f| {
+                    engines(
+                        f,
+                        f.area(),
+                        std::slice::from_ref(&e),
+                        &History::default(),
+                        &Theme::off(),
+                    )
+                })
+                .unwrap();
+            let rendered = row(terminal.backend().buffer(), 1);
+            assert!(rendered.contains(expected), "{rendered}");
+            assert!(rendered.contains("run 2 wait 1"), "{rendered}");
+            assert!(rendered.contains("KV ■■■■■····· 50%"), "{rendered}");
+            assert!(rendered.contains(" local-"), "{rendered}");
+            assert!(rendered.contains('…'), "{rendered}");
+            assert_eq!(rendered.contains("42 tok/s"), rate, "{rendered}");
+        }
+    }
+
+    #[test]
     fn narrow_engine_rows_keep_running_counts_before_kv_and_model() {
         let mut e = engine("vllm");
         e.model = Some("m".repeat(140));
         for (width, kv, model, rate) in [
             (26, false, false, false),
             (45, true, false, false),
-            (60, true, true, false),
+            (60, true, false, false),
+            (75, true, true, false),
             (120, true, true, true),
         ] {
             let mut terminal = Terminal::new(TestBackend::new(width, 3)).unwrap();

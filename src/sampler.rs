@@ -9,7 +9,7 @@ use crate::collect::{
 };
 use crate::config::Config;
 use crate::model::{HISTORY_CAP, History, PROC_HISTORY_CAP, SCHEMA_VERSION, Snapshot};
-use crate::source::{GpuSource, Host};
+use crate::source::{GpuSource, Host, TickHost};
 
 pub struct Sampler {
     host: Box<dyn Host>,
@@ -125,7 +125,8 @@ impl Sampler {
             dt_secs,
             cfg: &self.cfg,
         };
-        let host = self.host.as_ref();
+        let memo = TickHost::new(self.host.as_ref());
+        let host = &memo;
         let raw = self.gpu.sample();
         let (gpu, alloc, gpu_alerts) = self.gpu_collector.sample(&raw, &ctx);
         let (memory, mut alerts) = self.memory.sample(host, &ctx, &alloc);
@@ -283,6 +284,7 @@ fn push_rate(
 mod tests {
     use std::io;
     use std::time::Duration;
+    use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
     use super::*;
     use crate::model::{Engine, Level, NetLink, Process, Val};
@@ -390,6 +392,109 @@ mod tests {
             busy,
             available_kib,
         })
+    }
+
+    struct CountingHwmonHost {
+        reads: Rc<RefCell<HashMap<String, usize>>>,
+    }
+
+    impl Host for CountingHwmonHost {
+        fn read(&self, path: &str) -> io::Result<String> {
+            *self.reads.borrow_mut().entry(path.to_owned()).or_default() += 1;
+            match path {
+                "/sys/class/hwmon/hwmon2/name" => Ok("nvme".into()),
+                "/sys/class/hwmon/hwmon2/temp1_input" => Ok("43500".into()),
+                "/sys/class/hwmon/hwmon2/temp2_input" => Err(io::Error::from_raw_os_error(40)),
+                "/proc/diskstats" => {
+                    Ok("259 0 nvme0n1 10 11 1000 13 14 15 2000 17 0 19 20\n".into())
+                }
+                _ => missing(),
+            }
+        }
+        fn list(&self, dir: &str) -> io::Result<Vec<String>> {
+            Ok(match dir {
+                "/sys/class/hwmon" => vec!["hwmon2".into()],
+                "/sys/class/hwmon/hwmon2" => vec!["temp1_input".into()],
+                _ => Vec::new(),
+            })
+        }
+        fn read_link(&self, path: &str) -> io::Result<String> {
+            if path == "/sys/class/hwmon/hwmon2/device" {
+                Ok("../../../nvme/nvme0".into())
+            } else {
+                missing()
+            }
+        }
+        fn statvfs(&self, _: &str) -> io::Result<FsStat> {
+            missing()
+        }
+        fn http_get(&self, _: u16, _: &str, _: Duration) -> io::Result<String> {
+            missing()
+        }
+        fn docker_get(&self, _: &str) -> io::Result<String> {
+            missing()
+        }
+        fn nvme_smart(&self, _: &str) -> io::Result<crate::model::Smart> {
+            missing()
+        }
+        fn euid(&self) -> u32 {
+            1000
+        }
+        fn page_size(&self) -> u64 {
+            4096
+        }
+        fn clock_ticks(&self) -> u64 {
+            100
+        }
+    }
+
+    #[test]
+    fn thermal_and_disk_share_nvme_input_only_within_each_tick() {
+        let reads = Rc::new(RefCell::new(HashMap::new()));
+        let mut sampler = Sampler::new(
+            Box::new(CountingHwmonHost {
+                reads: reads.clone(),
+            }),
+            Box::new(SampleGpu),
+            Config::default(),
+        );
+        for count in 1..=2 {
+            let snapshot = sampler.tick();
+            assert_eq!(snapshot.thermal.sensors[0].temp_c, 43.5);
+            assert_eq!(snapshot.disk.devices[0].temp_c, Val::Ok(43.5));
+            assert_eq!(snapshot.disk.devices[0].smart, Val::na("needs root"));
+            assert_eq!(reads.borrow()["/sys/class/hwmon/hwmon2/temp1_input"], count);
+        }
+    }
+
+    #[test]
+    fn tick_memo_caches_input_errors_but_not_other_reads() {
+        let reads = Rc::new(RefCell::new(HashMap::new()));
+        let host = CountingHwmonHost {
+            reads: reads.clone(),
+        };
+        let failed_input = "/sys/class/hwmon/hwmon2/temp2_input";
+        let uncached = [
+            "/proc/meminfo",
+            "/sys/class/hwmon/hwmon2/name",
+            "/sys/class/nvme/nvme0/hwmon2/temp1_input",
+        ];
+        for count in 1..=2 {
+            let memo = TickHost::new(&host);
+            for _ in 0..2 {
+                assert_eq!(
+                    memo.read(failed_input).unwrap_err().raw_os_error(),
+                    Some(40)
+                );
+                for path in uncached {
+                    let _ = memo.read(path);
+                }
+            }
+            assert_eq!(reads.borrow()[failed_input], count);
+            for path in uncached {
+                assert_eq!(reads.borrow()[path], count * 2);
+            }
+        }
     }
 
     #[test]
