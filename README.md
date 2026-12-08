@@ -1,5 +1,9 @@
 # gracetop
 
+[![crates.io](https://img.shields.io/crates/v/gracetop.svg)](https://crates.io/crates/gracetop)
+[![CI](https://github.com/jaredlyon/gracetop/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jaredlyon/gracetop/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 A read-only, btop-style monitor for DGX Spark / GB10.
 Linux arm64 and x86_64; Rust 1.88 or newer to build.
 

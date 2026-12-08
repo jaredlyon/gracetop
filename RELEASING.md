@@ -77,6 +77,12 @@ older-glibc build environment, or explicitly raise and document the runtime
 requirement. Update both `dist-workspace.toml` (then regenerate `release.yml`)
 and `release-extras.yml`; newer runners alone do not preserve compatibility.
 
+### Known release annotations
+
+Homebrew style warnings about a missing `test do` block and inlinable helpers come from
+[cargo-dist 0.34.0's generated formula](https://github.com/axodotdev/cargo-dist/blob/294c1b25d372d86e74cafead8469b9f36d02da29/cargo-dist/templates/installer/homebrew.rb.j2#L59-L107).
+They are non-fatal; this version has no formula-test or helper-inlining configuration.
+
 ## Verify before announcing
 
 Download the complete release into an empty directory (install cosign 3.x separately from its official distribution):
