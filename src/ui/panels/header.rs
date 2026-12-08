@@ -104,4 +104,15 @@ mod tests {
                 .contains("CUDA 13.0")
         );
     }
+
+    #[test]
+    fn detected_nvidia_hardware_keeps_its_label_without_nvml() {
+        let mut snap = crate::ui::tests::snapshot();
+        snap.header.platform = Platform::OtherNvidia;
+        snap.header.driver_version = Val::na("NVML unavailable");
+        snap.header.cuda_version = Val::na("NVML unavailable");
+        let line = header_line(&snap.header, 1000, 200, &Theme::off()).to_string();
+        assert!(line.contains(" · NVIDIA · drv n/a · CUDA n/a"));
+        assert!(!line.contains("no GPU"));
+    }
 }

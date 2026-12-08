@@ -22,6 +22,17 @@ impl PlatformCollector {
         let platform = match &gpu.devices {
             Ok(devices) if devices.iter().any(|d| d.name.contains("GB10")) => Platform::Gb10,
             Ok(devices) if !devices.is_empty() => Platform::OtherNvidia,
+            _ if host
+                .list("/sys/bus/pci/devices")
+                .unwrap_or_default()
+                .iter()
+                .any(|device| {
+                    text(host, &format!("/sys/bus/pci/devices/{device}/vendor"))
+                        .is_some_and(|vendor| vendor.eq_ignore_ascii_case("0x10de"))
+                }) =>
+            {
+                Platform::OtherNvidia
+            }
             _ => Platform::NoNvidia,
         };
         let ticks = host
@@ -200,5 +211,39 @@ mod tests {
         assert_eq!(third.platform, Platform::NoNvidia);
         assert_eq!(third.driver_version, Val::na("NVML unavailable"));
         assert_eq!(self_ticks("bad stat"), None);
+    }
+
+    #[test]
+    fn missing_nvml_uses_pci_vendor_evidence_not_the_dmi_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "/sys/class/dmi/id/product_name", "AI TOP ATOM\n");
+        put(root, "/sys/bus/pci/devices/0000:00:01.0/vendor", "0x8086\n");
+        let cfg = Config::default();
+        let ctx = Ctx {
+            now_unix_ms: 0,
+            dt_secs: Some(1.0),
+            cfg: &cfg,
+        };
+        let mut collector = PlatformCollector::new();
+        let mut raw = GpuRaw {
+            driver_version: None,
+            cuda_version: None,
+            devices: Err("NVML unavailable: library missing".into()),
+        };
+        assert_eq!(
+            collector.sample(&host(root), &ctx, &raw).platform,
+            Platform::NoNvidia
+        );
+        put(root, "/sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n");
+        assert_eq!(
+            collector.sample(&host(root), &ctx, &raw).platform,
+            Platform::OtherNvidia
+        );
+        raw.devices = Ok(Vec::new());
+        assert_eq!(
+            collector.sample(&host(root), &ctx, &raw).platform,
+            Platform::OtherNvidia
+        );
     }
 }
