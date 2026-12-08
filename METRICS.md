@@ -245,7 +245,7 @@ with cluster meters.
 | Cluster membership (JSON-only) | `cpu.clusters[].core_ids` | IDs grouped by identical core kind | Empty core discovery → empty clusters. Clusters ordered perf first, then kind alphabetically. |
 | Cluster `%` | `cpu.clusters[].busy_pct` | Arithmetic mean of member busy percentages that are available | No known members → `"warming up"`. Not sum of core percentages. |
 | Cluster `avg … MHz` | `cpu.clusters[].avg_freq_mhz` | Integer arithmetic mean of available member `freq_mhz` values only, excluding idle/unavailable cores | None → `"idle"` if any member reports idle, otherwise `"not supported"` in JSON. TUI shows `avg idle` whenever a nonempty cluster has no available frequencies. On kernels without `cpuinfo_avg_freq`, the mean includes requested-frequency fallbacks. |
-| Measured-core count / `(n/m)` | `cpu.clusters[].freq_cores` | Number of members with available `freq_mhz`; denominator is `core_ids.len()` | Zero if no member frequency is available. A partial cluster displays `avg N (n/m) / max M MHz`; a fully measured cluster omits the count. Includes requested-frequency fallbacks when the average-frequency file is absent. |
+| Measured-core count / `(n/m)` | `cpu.clusters[].freq_cores` | Number of members with available `freq_mhz`; denominator is `core_ids.len()` | Zero if no member frequency is available. A partial cluster displays `avg N (n/m) / max M MHz`; a fully measured cluster omits the count. When the line is too narrow, `/ max M` is dropped first (`avg N (n/m) MHz`). Includes requested-frequency fallbacks when the average-frequency file is absent. |
 | Cluster `max … MHz` | `cpu.clusters[].max_freq_mhz` | Maximum successfully read `cpuinfo_max_freq` /1000 across members | None → `"not supported"`. Not the fastest currently observed member. |
 | `load` 1 / 5 / 15 minutes | `cpu.load_avg[0]`, `[1]`, `[2]` | First three `/proc/loadavg` numbers | Each missing/invalid/nonfinite/negative value defaults to `0`. Runnable/uninterruptible task load, not percent and not normalized by CPU count. |
 | `pinned` | `cpu.pinned_cores` | Number of cores whose known busy percent >=95 | Unknown busy values not counted; failed `/proc/stat` yields `0` and empty core/cluster arrays. Not a CPU-affinity count. |
@@ -289,7 +289,7 @@ JSON retains both domains regardless of the selected text or graph view.
 Graph labels `▼ …/s` and `▲ …/s` show the newest retained fabric RX/TX history
 sample, not the autoscale ceiling. With no CX7 links, the single `▼` graph and
 label use combined RX+TX over other interfaces instead. Graphs still scale to
-their visible history maximum. Empty histories label `0B/s`; skipped unknown
+their visible history maximum. Empty histories label `n/a`; skipped unknown
 samples can leave a label showing an earlier valid sample rather than this tick.
 
 ## Disk
@@ -334,7 +334,7 @@ fields. It is not a complete drive-health assessment or a failure prediction.
 | Shown name | JSON path | Exact source / formula / units | Missing behavior / limits |
 | --- | --- | --- | --- |
 | `hottest`, TGPU, TSOC, `nvme …`, `mlx5 asic`; full overlay sensor list | `thermal.sensors[].name`, `.temp_c` | Thermal zones `/sys/class/thermal/{thermal_zone*}/temp` /1000 °C; name = last dot-separated part of `device/path`, fallback `type`. Also `/sys/class/hwmon/{hwmon}/temp{n}_input` /1000, name = hwmon `name` plus lowercase `temp{n}_label` if present | Unreadable/invalid temperatures are excluded from this array and named separately in `unreadable_sensors`. hwmon names starting `acpitz` skipped to avoid duplicate zones. Empty array → “sensors n/a”. Sorted hottest first, name breaks ties. Hottest means hottest readable sensor, not full sensor coverage. Not fixed hwmon indices. |
-| ` · n unreadable`; overlay `unreadable: …` | `thermal.unreadable_sensors[]` | Sorted, deduplicated names of discovered sensors with readable names but failed/invalid temperature reads; same naming rules as readable sensors | Empty if none found; not a count of undiscovered hardware. The count is appended only to the first thermal-panel line (`hottest` or `sensors n/a`) when it fits; the overlay lists comma-separated names after readable sensors. |
+| ` · n unreadable`; overlay `unreadable …` | `thermal.unreadable_sensors[]` | Sorted, deduplicated names of discovered sensors with readable names but failed/invalid temperature reads; same naming rules as readable sensors | Empty if none found; not a count of undiscovered hardware. The count is appended only to the first thermal-panel line (`hottest` or `sensors n/a`) when it fits; the overlay lists one `unreadable {name}` row per sensor after readable sensors. |
 | `fan … rpm`, overlay `fan1`, `fan2`, … | `thermal.fans_rpm[]` | `/sys/class/hwmon/{hwmon}/fan{n}_input`, unsigned RPM (except skipped acpitz hwmons) | Unreadable/invalid fans omitted; empty list shown as n/a. Displayed with a trailing `?` (e.g. `fan 2? rpm`) when 1–99 RPM: no spinning fan turns that slowly and a stopped one reads 0. JSON keeps the raw value. Overlay numbering is collection order, not hardware connector identity. |
 | Labelled power `… W` (GPU panel and overlay) | `thermal.power_rails[].name`, `.watts` | `/sys/class/hwmon/{hwmon}/power{n}_input`, fallback `power{n}_average`, microwatts /1,000,000; label `power{n}_label`, fallback `{hwmon name} power{n}` | Missing/invalid values omitted. All `acpi_fan` power channels are excluded: their ACPI fan-state rating is not a system power reading. The optional `spbm` (spark_hwmon) driver contributes only `sys_total`, `soc_pkg`, `dc_input`, named by those labels, and drops readings ≥4294967295000 µW (invalid sentinel). Other hwmon power channels are unchanged. No accepted rails → empty array and no GPU-panel rail line; scope follows label, not necessarily whole system. Input/average semantics belong to driver. |
 | `critical …°C` | `thermal.critical_c` | Minimum `/sys/class/thermal/{thermal_zone*}/trip_point_{n}_temp` /1000 among entries whose corresponding `_type` is `critical` | None → `"not supported"`; not a hardcoded 104.8 °C. |
@@ -393,8 +393,10 @@ served-model lookup below.
 
 The served id or shortened fallback is cached per port while that engine remains
 cached. A changed metrics model label triggers another `/v1/models` lookup;
-failed/malformed/empty responses keep the fallback without retrying every tick.
-Lookup failure does not remove an otherwise detected engine.
+failed/malformed/empty responses keep the fallback without retrying every tick;
+timed-out or budget-interrupted lookups are not cached and retry on the next probe.
+A lookup failure never triggers the port's timeout backoff, so it does not remove
+an otherwise detected engine.
 
 Prometheus rows reserve `run`/`wait` and KV space before assigning model space.
 Long models end in `…`; the model is omitted when fewer than eight columns

@@ -308,8 +308,20 @@ impl EngineCollector {
                             .get(&probe.port)
                             .is_none_or(|(cached, _)| cached != label)
                     {
-                        let served = probe
-                            .get("/v1/models")
+                        let timed_out = probe.timed_out.get();
+                        let response = probe.get("/v1/models");
+                        probe.timed_out.set(timed_out);
+                        if response.as_ref().is_err_and(|error| {
+                            matches!(
+                                error.kind(),
+                                io::ErrorKind::Interrupted
+                                    | io::ErrorKind::TimedOut
+                                    | io::ErrorKind::WouldBlock
+                            )
+                        }) {
+                            return Ok(Some(engine));
+                        }
+                        let served = response
                             .ok()
                             .and_then(|body| serde_json::from_str::<Value>(&body).ok())
                             .and_then(|json| {
@@ -336,6 +348,7 @@ impl EngineCollector {
                     && let Some(models) = json.get("models").and_then(Value::as_array)
                 {
                     self.tokens.remove(&probe.port);
+                    self.served.remove(&probe.port);
                     let mut engine = empty_engine("ollama", probe.port);
                     engine.loaded_models = models
                         .iter()
@@ -359,6 +372,7 @@ impl EngineCollector {
                 .is_some_and(|object| object.contains_key("system"))
         {
             self.tokens.remove(&probe.port);
+            self.served.remove(&probe.port);
             let mut engine = empty_engine("comfyui", probe.port);
             if let Ok(queue) = probe.get("/queue")
                 && let Ok(json) = serde_json::from_str::<Value>(&queue)
@@ -720,6 +734,7 @@ mod tests {
         bodies: BTreeMap<(u16, String), String>,
         calls: RefCell<Vec<(u16, String)>>,
         timeout: Option<u16>,
+        errors: BTreeMap<(u16, String), io::ErrorKind>,
         files: BTreeMap<String, String>,
         links: BTreeMap<String, String>,
         docker: Option<String>,
@@ -752,6 +767,9 @@ mod tests {
             self.calls.borrow_mut().push((port, path.into()));
             if self.timeout == Some(port) {
                 return Err(io::ErrorKind::TimedOut.into());
+            }
+            if let Some(&kind) = self.errors.get(&(port, path.into())) {
+                return Err(kind.into());
             }
             if self.bodies.contains_key(&(port, path.into())) {
                 std::thread::sleep(self.delay.min(timeout));
@@ -913,6 +931,110 @@ mod tests {
                     .filter(|(_, path)| path == "/v1/models")
                     .count(),
                 2
+            );
+        }
+    }
+
+    #[test]
+    fn transient_served_model_errors_retry_without_engine_backoff() {
+        let cfg = Config::default();
+        for kind in [
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::Interrupted,
+        ] {
+            let mut host = Fake::default();
+            host.bodies.insert((8000, "/metrics".into()), VLLM.into());
+            host.errors.insert((8000, "/v1/models".into()), kind);
+            let mut collector = EngineCollector::new();
+            for tick in 0..6 {
+                if tick == 4 {
+                    host.errors.clear();
+                    host.bodies.insert(
+                        (8000, "/v1/models".into()),
+                        r#"{"data":[{"id":"served/model"}]}"#.into(),
+                    );
+                }
+                let rows = collector.sample(
+                    &host,
+                    &Ctx {
+                        now_unix_ms: tick * 5000,
+                        dt_secs: None,
+                        cfg: &cfg,
+                    },
+                    &[],
+                );
+                assert_eq!(rows.len(), 1, "{kind:?}, tick {tick}");
+                assert_eq!(rows[0].kind, "vllm");
+                assert_eq!(
+                    rows[0].model.as_deref(),
+                    Some(if tick < 4 {
+                        "qbench-g-flash-tp2"
+                    } else {
+                        "served/model"
+                    }),
+                    "{kind:?}, tick {tick}"
+                );
+                assert_eq!(
+                    host.calls
+                        .borrow()
+                        .iter()
+                        .filter(|(_, path)| path == "/v1/models")
+                        .count(),
+                    (tick as usize + 1).min(5),
+                    "{kind:?}, tick {tick}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn served_model_is_refetched_after_non_prometheus_service_replacement() {
+        let cfg = Config::default();
+        for (kind, path, body) in [
+            ("ollama", "/api/ps", r#"{"models":[]}"#),
+            ("comfyui", "/system_stats", r#"{"system":{}}"#),
+        ] {
+            let mut host = Fake::default();
+            let mut collector = EngineCollector::new();
+            for (now, expected_kind, id) in [
+                (0, "vllm", "served/old"),
+                (5000, kind, ""),
+                (10000, "vllm", "served/new"),
+            ] {
+                host.bodies.clear();
+                if expected_kind == "vllm" {
+                    host.bodies.insert((8000, "/metrics".into()), VLLM.into());
+                    host.bodies.insert(
+                        (8000, "/v1/models".into()),
+                        format!(r#"{{"data":[{{"id":"{id}"}}]}}"#),
+                    );
+                } else {
+                    host.bodies.insert((8000, path.into()), body.into());
+                }
+                let rows = collector.sample(
+                    &host,
+                    &Ctx {
+                        now_unix_ms: now,
+                        dt_secs: None,
+                        cfg: &cfg,
+                    },
+                    &[],
+                );
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].kind, expected_kind);
+                if expected_kind == "vllm" {
+                    assert_eq!(rows[0].model.as_deref(), Some(id));
+                }
+            }
+            assert_eq!(
+                host.calls
+                    .borrow()
+                    .iter()
+                    .filter(|(_, path)| path == "/v1/models")
+                    .count(),
+                2,
+                "{kind}"
             );
         }
     }

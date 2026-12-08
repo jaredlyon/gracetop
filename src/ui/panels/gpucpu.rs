@@ -353,7 +353,16 @@ pub fn cpu(f: &mut Frame, area: Rect, c: &Cpu, h: &History, t: &Theme) {
             let label = if label.len() + 10 <= usize::from(inner.width) {
                 label
             } else {
-                kind
+                let short = if cluster.freq_cores == 0 && total > 0 {
+                    format!("{kind}  avg {avg}")
+                } else {
+                    format!("{kind}  avg {avg} MHz")
+                };
+                if short.len() + 10 <= usize::from(inner.width) {
+                    short
+                } else {
+                    kind
+                }
             };
             value_meter(
                 f,
@@ -666,6 +675,51 @@ mod tests {
                     cpu(f, area, &c, &History::default(), &Theme::off())
                 }));
                 assert!(output.contains(expected), "missing {expected}: {output}");
+            }
+        }
+    }
+
+    #[test]
+    fn compact_cpu_keeps_average_before_dropping_frequency_label() {
+        let mut c = cpu_data("X925");
+        let core = c.cores[0].clone();
+        c.cores = (0..10).map(|id| Core { id, ..core.clone() }).collect();
+        c.clusters[0].core_ids = (0..10).collect();
+        c.clusters[0].max_freq_mhz = Val::Ok(3900);
+        for (measured, avg, narrow_width, short, full) in [
+            (
+                8,
+                Val::Ok(3659),
+                100,
+                "X925 perf  avg 3659 (8/10) MHz",
+                "X925 perf  avg 3659 (8/10) / max 3900 MHz",
+            ),
+            (
+                10,
+                Val::Ok(3659),
+                80,
+                "X925 perf  avg 3659 MHz",
+                "X925 perf  avg 3659 / max 3900 MHz",
+            ),
+            (
+                0,
+                Val::na("idle"),
+                80,
+                "X925 perf  avg idle",
+                "X925 perf  avg idle / max 3900 MHz",
+            ),
+        ] {
+            c.clusters[0].freq_cores = measured;
+            c.clusters[0].avg_freq_mhz = avg;
+            for (width, expected) in [(narrow_width, short), (120, full)] {
+                let b = render(width, 24, |f, area| {
+                    let cpu_area = Rect::new(area.width / 2, 0, area.width / 2, 4);
+                    cpu(f, cpu_area, &c, &History::default(), &Theme::off())
+                });
+                let line: String = (width / 2..width).map(|x| b[(x, 2)].symbol()).collect();
+                assert!(line.contains(expected), "missing {expected}: {line}");
+                assert_eq!(line.contains("/ max 3900 MHz"), width == 120, "{line}");
+                assert!(line.contains('■'), "{line}");
             }
         }
     }
