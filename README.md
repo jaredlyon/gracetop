@@ -24,7 +24,7 @@ redacted by default.
 gracetop · spark · NVIDIA DGX Spark · 1.0s
 ╭─┐mem┌─────────────────────────────────────┐121.7G unified┌─╮
 │███████████████████████▓▓▓▓▓▞▒░░░░????········              │
-├─GPU:─71.9G─59%──apps:─15G─12%──cache:─8.7G─7%──free:─20.8G─┤
+├─GPU alloc:─71.9G──anon:─15G──cache:─8.7G──unused:─20.8G──────┤
 │ ⣀⣀⣀⣤⣶⣿          ⣀⣀⣀⣀             ⣀⣀⣤⣤           ⣀⣀⣀⣀    │
 │▞shm 0.6G ▒kernel 1.4G ?unaccounted 3.2G · available 28.4G   │
 ╰───────────────────────────────────────────────────────────╯

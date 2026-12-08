@@ -82,6 +82,9 @@ impl DiskCollector {
                     mount,
                     total_bytes: stat.total_bytes,
                     avail_bytes: stat.avail_bytes,
+                    used_bytes: stat
+                        .total_bytes
+                        .saturating_sub(stat.free_bytes.unwrap_or(stat.avail_bytes)),
                 });
             }
         }
@@ -252,12 +255,14 @@ mod tests {
                 Filesystem {
                     mount: "/".into(),
                     total_bytes: 1000,
-                    avail_bytes: 400
+                    avail_bytes: 400,
+                    used_bytes: 600,
                 },
                 Filesystem {
                     mount: "/data disk".into(),
                     total_bytes: 2000,
-                    avail_bytes: 1000
+                    avail_bytes: 1000,
+                    used_bytes: 1000,
                 },
             ]
         );
@@ -270,6 +275,31 @@ mod tests {
         let second = collector.sample(&host(root), &ctx);
         assert_eq!(second.devices[0].read_bytes_per_s, Val::Ok(25_600.0));
         assert_eq!(second.devices[0].write_bytes_per_s, Val::Ok(102_400.0));
+    }
+
+    #[test]
+    fn filesystem_used_excludes_reserved_blocks_with_legacy_fixture_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "/proc/mounts", "/dev/sda1 / ext4 rw 0 0\n");
+        let cfg = Config::default();
+        let ctx = Ctx {
+            now_unix_ms: 0,
+            dt_secs: None,
+            cfg: &cfg,
+        };
+        for (json, used) in [
+            (
+                r#"{"/":{"total_bytes":1000,"avail_bytes":400,"free_bytes":600}}"#,
+                400,
+            ),
+            (r#"{"/":{"total_bytes":1000,"avail_bytes":400}}"#, 600),
+        ] {
+            fs::write(root.join("statvfs.json"), json).unwrap();
+            let disk = DiskCollector::new().sample(&host(root), &ctx);
+            assert_eq!(disk.filesystems[0].used_bytes, used);
+            assert_eq!(disk.filesystems[0].avail_bytes, 400);
+        }
     }
 
     #[test]
@@ -304,6 +334,7 @@ mod tests {
                 mount: "/data".into(),
                 total_bytes: 2000,
                 avail_bytes: 1000,
+                used_bytes: 1000,
             }]
         );
     }

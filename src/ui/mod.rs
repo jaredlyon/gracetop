@@ -398,6 +398,7 @@ mod tests {
                         core_ids: (0..10).collect(),
                         busy_pct: Val::Ok(25.0),
                         avg_freq_mhz: Val::Ok(2400),
+                        freq_cores: 10,
                         max_freq_mhz: Val::Ok(3000),
                     },
                     CoreCluster {
@@ -406,6 +407,7 @@ mod tests {
                         core_ids: (10..20).collect(),
                         busy_pct: Val::Ok(25.0),
                         avg_freq_mhz: Val::Ok(2400),
+                        freq_cores: 10,
                         max_freq_mhz: Val::Ok(2800),
                     },
                 ],
@@ -424,6 +426,7 @@ mod tests {
                 }],
                 fans_rpm: vec![1200],
                 power_rails: vec![],
+                unreadable_sensors: vec![],
                 critical_c: Val::Ok(104.8),
                 level: Level::Ok,
             },
@@ -791,6 +794,7 @@ mod tests {
         snapshot.cpu.clusters = (0..20)
             .map(|id| CoreCluster {
                 core_ids: vec![id],
+                freq_cores: 1,
                 ..cluster.clone()
             })
             .collect();

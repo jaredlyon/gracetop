@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,7 @@ pub struct EngineCollector {
     unprobed: BTreeMap<u16, u8>,
     next_port: Option<u16>,
     tokens: BTreeMap<u16, TokenCounters>,
+    served: HashMap<u16, (String, String)>,
     backoff: BTreeMap<u16, u64>,
     docker_ports: BTreeMap<u16, String>,
     docker_after: u64,
@@ -292,6 +293,7 @@ impl EngineCollector {
         self.cached
             .retain(|port, _| self.unprobed.get(port).is_none_or(|misses| *misses < 3));
         self.tokens.retain(|port, _| self.cached.contains_key(port));
+        self.served.retain(|port, _| self.cached.contains_key(port));
         self.cached.values().cloned().collect()
     }
 
@@ -299,7 +301,30 @@ impl EngineCollector {
         match probe.get("/metrics") {
             Ok(text) => {
                 if let Some(kind) = metric_kind(&text) {
-                    return Ok(Some(self.prometheus_engine(kind, probe.port, &text, now)));
+                    let mut engine = self.prometheus_engine(kind, probe.port, &text, now);
+                    if let Some(label) = self.tokens.get(&probe.port).and_then(|p| p.model.as_ref())
+                        && self
+                            .served
+                            .get(&probe.port)
+                            .is_none_or(|(cached, _)| cached != label)
+                    {
+                        let served = probe
+                            .get("/v1/models")
+                            .ok()
+                            .and_then(|body| serde_json::from_str::<Value>(&body).ok())
+                            .and_then(|json| {
+                                json.get("data")?
+                                    .get(0)?
+                                    .get("id")?
+                                    .as_str()
+                                    .filter(|id| !id.is_empty())
+                                    .map(sanitize)
+                            })
+                            .unwrap_or_else(|| shorten_model(label));
+                        engine.model = Some(served.clone());
+                        self.served.insert(probe.port, (label.clone(), served));
+                    }
+                    return Ok(Some(engine));
                 }
             }
             Err(error) if terminal_error(&error) => return Err(error),
@@ -350,7 +375,12 @@ impl EngineCollector {
         let mut metrics = parse_metrics(text);
         let mut engine = empty_engine(kind, port);
         let model = metrics.model.take();
-        engine.model = model.as_deref().map(sanitize);
+        engine.model = model.as_deref().map(|label| {
+            self.served
+                .get(&port)
+                .filter(|(cached, _)| cached == label)
+                .map_or_else(|| shorten_model(label), |(_, id)| id.clone())
+        });
         type Names = &'static [&'static str];
         let (running, waiting, kv, prompt, generated): (Names, Names, Names, Names, Names) =
             match kind {
@@ -435,6 +465,22 @@ impl EngineCollector {
         );
         engine
     }
+}
+
+fn shorten_model(label: &str) -> String {
+    for part in label.split('/') {
+        if let Some(model) = part.strip_prefix("models--")
+            && let Some((org, name)) = model.split_once("--")
+        {
+            return sanitize(&format!("{org}/{name}"));
+        }
+    }
+    sanitize(
+        label
+            .rsplit('/')
+            .find(|part| !part.is_empty())
+            .unwrap_or(label),
+    )
 }
 
 fn gpu_size(process: &Process) -> u64 {
@@ -762,6 +808,131 @@ mod tests {
             model_label("other=\"comma, space }\",model_name=\"a model\""),
             Some("a model".into())
         );
+    }
+
+    #[test]
+    fn served_model_ids_and_fallbacks_are_cached_until_label_changes() {
+        const LABEL: &str = "/root/.cache/huggingface/hub/models--local-inference-lab--Qwen3.8-Flash-Next-NVFP4/snapshots/7c4f1bc1a2d6847e0cbc01ac6b823f00251de8dd";
+        const ID: &str = "local-inference-lab/Qwen3.8-Flash-Next-NVFP4";
+        for (response, expected) in [
+            (Some(format!(r#"{{"data":[{{"id":"{ID}"}}]}}"#)), ID),
+            (
+                Some(r#"{"data":[{"id":"served/model"}]}"#.into()),
+                "served/model",
+            ),
+            (None, ID),
+            (Some("not JSON".into()), ID),
+            (Some(r#"{"data":[]}"#.into()), ID),
+            (Some(r#"{"data":[{"id":""}]}"#.into()), ID),
+            (Some(r#"{"data":[{"id":7}]}"#.into()), ID),
+            (
+                Some(r#"{"data":[{"id":"served\nid"}]}"#.into()),
+                "served?id",
+            ),
+        ] {
+            let mut host = Fake::default();
+            host.bodies.insert(
+                (8000, "/metrics".into()),
+                VLLM.replace("qbench-g-flash-tp2", LABEL),
+            );
+            if let Some(body) = response {
+                host.bodies.insert((8000, "/v1/models".into()), body);
+            }
+            let cfg = Config::default();
+            let mut collector = EngineCollector::new();
+            for now in [0, 5000] {
+                let rows = collector.sample(
+                    &host,
+                    &Ctx {
+                        now_unix_ms: now,
+                        dt_secs: None,
+                        cfg: &cfg,
+                    },
+                    &[],
+                );
+                assert_eq!(rows[0].model.as_deref(), Some(expected));
+            }
+            assert_eq!(
+                host.calls
+                    .borrow()
+                    .iter()
+                    .filter(|(_, path)| path == "/v1/models")
+                    .count(),
+                1
+            );
+            host.bodies.insert(
+                (8000, "/metrics".into()),
+                VLLM.replace("qbench-g-flash-tp2", "replacement"),
+            );
+            collector.sample(
+                &host,
+                &Ctx {
+                    now_unix_ms: 10000,
+                    dt_secs: None,
+                    cfg: &cfg,
+                },
+                &[],
+            );
+            assert_eq!(
+                host.calls
+                    .borrow()
+                    .iter()
+                    .filter(|(_, path)| path == "/v1/models")
+                    .count(),
+                2
+            );
+            host.bodies.clear();
+            collector.sample(
+                &host,
+                &Ctx {
+                    now_unix_ms: 15000,
+                    dt_secs: None,
+                    cfg: &cfg,
+                },
+                &[],
+            );
+            assert!(collector.served.is_empty());
+            host.bodies.insert(
+                (8000, "/metrics".into()),
+                "vllm:num_requests_running 0\n".into(),
+            );
+            let rows = collector.sample(
+                &host,
+                &Ctx {
+                    now_unix_ms: 20000,
+                    dt_secs: None,
+                    cfg: &cfg,
+                },
+                &[],
+            );
+            assert_eq!(rows[0].model, None);
+            assert_eq!(
+                host.calls
+                    .borrow()
+                    .iter()
+                    .filter(|(_, path)| path == "/v1/models")
+                    .count(),
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn model_fallback_shortens_paths_without_losing_name_segments() {
+        for (label, expected) in [
+            (
+                "/cache/models--org--model--variant/snapshots/hash",
+                "org/model--variant",
+            ),
+            ("/models/local-model/", "local-model"),
+            ("org/model", "model"),
+            ("plain-model", "plain-model"),
+            ("/", "/"),
+            ("", ""),
+            ("/models/a\nmodel", "a?model"),
+        ] {
+            assert_eq!(shorten_model(label), expected);
+        }
     }
 
     #[test]

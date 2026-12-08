@@ -333,9 +333,20 @@ pub fn cpu(f: &mut Frame, area: Rect, c: &Cpu, h: &History, t: &Theme) {
             "A725" => "A725 eff".to_string(),
             _ => cluster.kind.clone(),
         };
+        let total = cluster.core_ids.len();
+        let avg = if cluster.freq_cores == 0 && total > 0 {
+            "idle".into()
+        } else if (cluster.freq_cores as usize) < total {
+            format!(
+                "{} ({}/{total})",
+                integer(&cluster.avg_freq_mhz),
+                cluster.freq_cores
+            )
+        } else {
+            integer(&cluster.avg_freq_mhz)
+        };
         let label = format!(
-            "{kind}  avg {} / max {} MHz",
-            integer(&cluster.avg_freq_mhz),
+            "{kind}  avg {avg} / max {} MHz",
             integer(&cluster.max_freq_mhz)
         );
         if compact {
@@ -510,6 +521,7 @@ mod tests {
                 core_ids: vec![5, 6],
                 busy_pct: Val::Ok(100.0),
                 avg_freq_mhz: Val::Ok(3000),
+                freq_cores: 2,
                 max_freq_mhz: Val::Ok(3200),
             }],
             load_avg: [1.2, 2.3, 3.4],
@@ -626,6 +638,39 @@ mod tests {
     }
 
     #[test]
+    fn cpu_cluster_headers_show_measured_core_count_or_idle() {
+        let mut c = cpu_data("X925");
+        let core = c.cores[0].clone();
+        c.cores = (0..10).map(|id| Core { id, ..core.clone() }).collect();
+        c.clusters[0].core_ids = (0..10).collect();
+        for (measured, avg, expected) in [
+            (
+                6,
+                Val::Ok(3000),
+                "X925 perf  avg 3000 (6/10) / max 3200 MHz",
+            ),
+            (0, Val::na("idle"), "X925 perf  avg idle / max 3200 MHz"),
+            (10, Val::Ok(3000), "X925 perf  avg 3000 / max 3200 MHz"),
+        ] {
+            c.clusters[0].freq_cores = measured;
+            c.clusters[0].avg_freq_mhz = avg;
+            for core in &mut c.cores {
+                core.freq_mhz = if core.id < measured {
+                    Val::Ok(3000)
+                } else {
+                    Val::na("idle")
+                };
+            }
+            for compact in [false, true] {
+                let output = contents(&render(80, cpu_height(&c, compact, 80), |f, area| {
+                    cpu(f, area, &c, &History::default(), &Theme::off())
+                }));
+                assert!(output.contains(expected), "missing {expected}: {output}");
+            }
+        }
+    }
+
+    #[test]
     fn compact_clusters_have_meters_without_arm_labels_on_other_cpus() {
         let c = cpu_data("cpu");
         let b = render(80, cpu_height(&c, true, 80), |f, area| {
@@ -693,6 +738,7 @@ mod tests {
             })
             .collect();
         c.clusters[0].core_ids = (0..10).collect();
+        c.clusters[0].freq_cores = 10;
         let mut efficiency = c.clusters[0].clone();
         efficiency.kind = "A725".into();
         efficiency.core_ids = (10..20).collect();

@@ -70,13 +70,18 @@ impl CpuCollector {
                 .ok()
                 .and_then(|midr| core_kind(&midr))
                 .unwrap_or_else(|| "cpu".into());
-            let freq = read_khz(host, &format!("{root}/cpufreq/cpuinfo_avg_freq"))
-                .or_else(|_| read_khz(host, &format!("{root}/cpufreq/scaling_cur_freq")));
+            let freq = match host.read(&format!("{root}/cpufreq/cpuinfo_avg_freq")) {
+                Ok(text) => Val::from(parse_khz(&text)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    Val::from(read_khz(host, &format!("{root}/cpufreq/scaling_cur_freq")))
+                }
+                Err(_) => Val::na("idle"),
+            };
             cores.push(Core {
                 id,
                 kind,
                 busy_pct: busy_pct(self.previous.get(name), *ticks),
-                freq_mhz: Val::from(freq),
+                freq_mhz: freq,
             });
         }
         self.previous = current;
@@ -124,9 +129,19 @@ impl CpuCollector {
                 } else {
                     Val::na("warming up")
                 },
-                avg_freq_mhz: freq_sum
-                    .checked_div(freq_count)
-                    .map_or_else(|| Val::na("not supported"), |f| Val::Ok(f as u32)),
+                avg_freq_mhz: freq_sum.checked_div(freq_count).map_or_else(
+                    || {
+                        if members.iter().any(
+                            |core| matches!(&core.freq_mhz, Val::Unavailable(reason) if reason == "idle"),
+                        ) {
+                            Val::na("idle")
+                        } else {
+                            Val::na("not supported")
+                        }
+                    },
+                    |f| Val::Ok(f as u32),
+                ),
+                freq_cores: freq_count as u32,
                 max_freq_mhz: max_freq.map_or_else(|| Val::na("not supported"), Val::Ok),
             });
         }
@@ -218,6 +233,10 @@ fn read_khz(host: &dyn Host, path: &str) -> Result<u32, String> {
         io::ErrorKind::NotFound => "not supported".into(),
         _ => error.to_string(),
     })?;
+    parse_khz(&text)
+}
+
+fn parse_khz(text: &str) -> Result<u32, String> {
     text.trim()
         .parse::<u64>()
         .ok()
@@ -233,10 +252,13 @@ mod tests {
     use crate::source::FsStat;
     use std::time::Duration;
 
-    struct FakeHost(BTreeMap<String, String>);
+    struct FakeHost(BTreeMap<String, String>, BTreeMap<String, io::ErrorKind>);
 
     impl Host for FakeHost {
         fn read(&self, path: &str) -> io::Result<String> {
+            if let Some(kind) = self.1.get(path) {
+                return Err((*kind).into());
+            }
             self.0
                 .get(path)
                 .cloned()
@@ -288,7 +310,7 @@ mod tests {
             ("/sys/devices/system/cpu/cpu1/cpufreq/cpuinfo_avg_freq".into(), "2800000\n".into()),
             ("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq".into(), "2500000\n".into()),
             ("/sys/devices/system/cpu/cpu1/cpufreq/cpuinfo_max_freq".into(), "3900000\n".into()),
-        ]));
+        ]), BTreeMap::new());
         let mut collector = CpuCollector::new();
         let first = collector.sample(&host, &ctx);
         assert_eq!(first.total_pct, Val::na("warming up"));
@@ -308,6 +330,9 @@ mod tests {
         assert!(second.clusters[0].perf);
         assert_eq!(second.clusters[0].core_ids, [1]);
         assert_eq!(second.clusters[0].avg_freq_mhz, Val::Ok(2800));
+        assert_eq!(second.clusters[0].freq_cores, 1);
+        assert_eq!(second.clusters[1].avg_freq_mhz, Val::Ok(2000));
+        assert_eq!(second.clusters[1].freq_cores, 1);
         assert_eq!(second.clusters[0].max_freq_mhz, Val::Ok(3900));
         assert_eq!(second.load_avg, [1.25, 2.5, 3.75]);
         host.0.insert(
@@ -320,6 +345,70 @@ mod tests {
     }
 
     #[test]
+    fn idle_frequency_reads_are_excluded_and_only_missing_reads_fall_back() {
+        let cfg = Config::default();
+        let ctx = Ctx {
+            now_unix_ms: 0,
+            dt_secs: None,
+            cfg: &cfg,
+        };
+        let mut host = FakeHost(
+            BTreeMap::from([
+                (
+                    "/proc/stat".into(),
+                    "cpu 3 0 0 15\ncpu0 1 0 0 5\ncpu1 1 0 0 5\ncpu2 1 0 0 5".into(),
+                ),
+                (
+                    "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq".into(),
+                    "3900000".into(),
+                ),
+                (
+                    "/sys/devices/system/cpu/cpu1/cpufreq/cpuinfo_avg_freq".into(),
+                    "3000000".into(),
+                ),
+                (
+                    "/sys/devices/system/cpu/cpu2/cpufreq/scaling_cur_freq".into(),
+                    "2000000".into(),
+                ),
+            ]),
+            BTreeMap::from([(
+                "/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_avg_freq".into(),
+                io::ErrorKind::WouldBlock,
+            )]),
+        );
+        let mut collector = CpuCollector::new();
+        let sample = collector.sample(&host, &ctx);
+        assert_eq!(sample.cores[0].freq_mhz, Val::na("idle"));
+        assert_eq!(sample.cores[1].freq_mhz, Val::Ok(3000));
+        assert_eq!(sample.cores[2].freq_mhz, Val::Ok(2000));
+        assert_eq!(sample.clusters[0].avg_freq_mhz, Val::Ok(2500));
+        assert_eq!(sample.clusters[0].freq_cores, 2);
+
+        host.0
+            .insert("/proc/stat".into(), "cpu 1 0 0 5\ncpu0 1 0 0 5".into());
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::PermissionDenied] {
+            host.1.insert(
+                "/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_avg_freq".into(),
+                kind,
+            );
+            let sample = collector.sample(&host, &ctx);
+            assert_eq!(sample.cores[0].freq_mhz, Val::na("idle"));
+            assert_eq!(sample.clusters[0].avg_freq_mhz, Val::na("idle"));
+            assert_eq!(sample.clusters[0].freq_cores, 0);
+        }
+
+        host.1.clear();
+        host.1.insert(
+            "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq".into(),
+            io::ErrorKind::PermissionDenied,
+        );
+        let sample = collector.sample(&host, &ctx);
+        assert_eq!(sample.cores[0].freq_mhz, Val::na("needs root"));
+        assert_eq!(sample.clusters[0].avg_freq_mhz, Val::na("not supported"));
+        assert_eq!(sample.clusters[0].freq_cores, 0);
+    }
+
+    #[test]
     fn decreasing_iowait_invalidates_total_core_and_cluster_until_next_interval() {
         let cfg = Config::default();
         let ctx = Ctx {
@@ -327,10 +416,13 @@ mod tests {
             dt_secs: Some(1.0),
             cfg: &cfg,
         };
-        let mut host = FakeHost(BTreeMap::from([(
-            "/proc/stat".into(),
-            "cpu 100 0 0 100 100 0 0 0\ncpu0 100 0 0 100 100 0 0 0".into(),
-        )]));
+        let mut host = FakeHost(
+            BTreeMap::from([(
+                "/proc/stat".into(),
+                "cpu 100 0 0 100 100 0 0 0\ncpu0 100 0 0 100 100 0 0 0".into(),
+            )]),
+            BTreeMap::new(),
+        );
         let mut collector = CpuCollector::new();
         collector.sample(&host, &ctx);
         host.0.insert(
@@ -371,12 +463,14 @@ mod tests {
             dt_secs: None,
             cfg: &cfg,
         };
-        let host = FakeHost(BTreeMap::from([(
-            "/proc/stat".into(),
-            "cpu 1 0 0 5\ncpu0 1 0 0 5".into(),
-        )]));
+        let host = FakeHost(
+            BTreeMap::from([("/proc/stat".into(), "cpu 1 0 0 5\ncpu0 1 0 0 5".into())]),
+            BTreeMap::new(),
+        );
         let sample = CpuCollector::new().sample(&host, &ctx);
         assert_eq!(sample.cores[0].kind, "cpu");
         assert!(matches!(sample.cores[0].freq_mhz, Val::Unavailable(_)));
+        assert_eq!(sample.clusters[0].avg_freq_mhz, Val::na("not supported"));
+        assert_eq!(sample.clusters[0].freq_cores, 0);
     }
 }
