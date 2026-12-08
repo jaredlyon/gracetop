@@ -77,7 +77,7 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   sensor selection; excluded ACPI fan-state power ratings from system power
   ([#4](https://github.com/jaredlyon/gracetop/pull/4),
   [#5](https://github.com/jaredlyon/gracetop/pull/5)).
-- Restored the terminal before exiting on SIGTERM, SIGHUP or SIGINT in TUI mode.
+- Restored the terminal before exiting on SIGTERM or SIGINT in TUI mode. A second delivery of the same signal, or SIGHUP, terminates immediately without terminal cleanup.
 - Included Debian copyright metadata and the complete Gruvbox MIT/X11 license.
 
 [Unreleased]: https://github.com/jaredlyon/gracetop/compare/v0.1.0...HEAD

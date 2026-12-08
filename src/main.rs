@@ -386,10 +386,12 @@ fn install_tui_signal_handlers() -> io::Result<()> {
     // SAFETY: sigaction is a C struct; its mask is initialized before registration.
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     action.sa_sigaction = handle_tui_signal as *const () as libc::sighandler_t;
+    // A repeated signal must still terminate if terminal IO blocks graceful cleanup.
+    action.sa_flags = libc::SA_RESETHAND;
     // SAFETY: action owns a valid mask, and the handler only performs a lock-free atomic store.
     unsafe {
         libc::sigemptyset(&mut action.sa_mask);
-        for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+        for signal in [libc::SIGTERM, libc::SIGINT] {
             if libc::sigaction(signal, &action, std::ptr::null_mut()) == -1 {
                 return Err(io::Error::last_os_error());
             }
@@ -462,16 +464,60 @@ mod tests {
     #[test]
     fn tui_signals_return_conventional_exit_codes_without_a_terminal() {
         assert_eq!(tui_signal_exit_code(), None);
-        for (signal, expected) in [
-            (libc::SIGTERM, 143),
-            (libc::SIGHUP, 129),
-            (libc::SIGINT, 130),
-        ] {
+        for (signal, expected) in [(libc::SIGTERM, 143), (libc::SIGINT, 130)] {
             handle_tui_signal(signal);
             assert_eq!(tui_signal_exit_code(), Some(ExitCode::from(expected)));
         }
         TUI_SIGNAL.store(0, Ordering::Relaxed);
         assert_eq!(tui_signal_exit_code(), None);
+    }
+
+    #[test]
+    fn tui_signal_handlers_preserve_hangup_and_allow_forced_exit() {
+        const CHILD_ENV: &str = "GRACETOP_TEST_SIGNAL_HANDLERS";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            // Signal dispositions are process-wide; isolate this test from parallel tests.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::tui_signal_handlers_preserve_hangup_and_allow_forced_exit",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        // SAFETY: this isolated child installs a valid default disposition for SIGHUP.
+        assert_ne!(
+            unsafe { libc::signal(libc::SIGHUP, libc::SIG_DFL) },
+            libc::SIG_ERR
+        );
+        install_tui_signal_handlers().unwrap();
+        for signal in [libc::SIGHUP, libc::SIGTERM, libc::SIGINT] {
+            // SAFETY: sigaction initializes this valid output struct without changing the handler.
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                unsafe { libc::sigaction(signal, std::ptr::null(), &mut action) },
+                0
+            );
+            if signal == libc::SIGHUP {
+                assert_eq!(action.sa_sigaction, libc::SIG_DFL);
+            } else {
+                assert_eq!(
+                    action.sa_sigaction,
+                    handle_tui_signal as *const () as libc::sighandler_t
+                );
+                assert_ne!(action.sa_flags & libc::SA_RESETHAND, 0);
+            }
+        }
     }
 
     #[test]
