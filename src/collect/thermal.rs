@@ -160,6 +160,7 @@ fn text(host: &dyn Host, path: &str) -> Option<String> {
 }
 
 fn scaled(host: &dyn Host, path: &str, divisor: f64) -> Option<f64> {
+    // Parse failures remain unreadable, but only I/O failures back off in TickHost.
     Some(text(host, path)?.parse::<i64>().ok()? as f64 / divisor)
 }
 
@@ -203,6 +204,44 @@ mod tests {
             cfg: &cfg,
         };
         ThermalCollector::new().sample(&host, &ctx)
+    }
+
+    #[test]
+    fn parse_failures_remain_unreadable_without_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = "/sys/class/hwmon/hwmon0/temp1_input";
+        put(dir.path(), "/sys/class/hwmon/hwmon0/name", "nvme");
+        put(dir.path(), path, "invalid");
+        let host = FixtureHost::open(
+            dir.path(),
+            &FixtureMeta {
+                steps: 1,
+                dt_ms: 1000,
+                euid: 1000,
+                page_size: 4096,
+                clock_ticks: 100,
+                redacted: true,
+                step_dt_ms: Vec::new(),
+            },
+        )
+        .unwrap();
+        let cfg = Config::default();
+        let ctx = Ctx {
+            now_unix_ms: 0,
+            dt_secs: None,
+            cfg: &cfg,
+        };
+        let mut collector = ThermalCollector::new();
+        let mut backoff = std::collections::HashMap::new();
+        let (failed, _) =
+            collector.sample(&crate::source::TickHost::new(&host, &mut backoff, 0), &ctx);
+        assert_eq!(failed.unreadable_sensors, ["nvme"]);
+        assert!(backoff.is_empty());
+        put(dir.path(), path, "45000");
+        let (recovered, _) =
+            collector.sample(&crate::source::TickHost::new(&host, &mut backoff, 1), &ctx);
+        assert!(recovered.unreadable_sensors.is_empty());
+        assert_eq!(recovered.sensors[0].temp_c, 45.0);
     }
 
     #[test]

@@ -165,6 +165,8 @@ fn network_lines(net: &Net, width: u16, height: u16, t: &Theme) -> Vec<Line<'sta
     let can_expand =
         up_count * 2 + usize::from(net.peer.is_some()) + usize::from(management) <= room;
     let mut lines = Vec::new();
+    let mut omitted = up_count.saturating_sub(room) + net.other.iter().filter(|i| i.up).count();
+    let mut last_interfaces = 0;
     for link in net.links.iter().filter(|l| l.up).take(room) {
         let speed = link
             .speed_mbps
@@ -192,7 +194,7 @@ fn network_lines(net: &Net, width: u16, height: u16, t: &Theme) -> Vec<Line<'sta
             "eth"
         };
         let mixed = rx_kind != tx_kind;
-        let rates = if width >= 44 {
+        let mut rates = if width >= 44 {
             format!(
                 "rdma ▼{} ▲{} eth ▼{} ▲{}",
                 compact_rate(&link.rdma_rx_bytes_per_s),
@@ -210,19 +212,18 @@ fn network_lines(net: &Net, width: u16, height: u16, t: &Theme) -> Vec<Line<'sta
             format!("▼{} ▲{} {rx_kind}", compact_rate(rx), compact_rate(tx))
         };
         let mut text = format!("{}{speed} {rates}", link.iface);
+        if Line::raw(text.as_str()).width() > usize::from(width) && !mixed && width < 44 {
+            rates.truncate(rates.len() - rx_kind.len() - 1);
+            text = format!("{}{speed} {rates}", link.iface);
+        }
         if Line::raw(text.as_str()).width() > usize::from(width) && can_expand {
             let mut name = format!("{}{speed}", link.iface);
             if Line::raw(name.as_str()).width() > usize::from(width) {
                 name.clone_from(&link.iface);
             }
-            let rates =
-                if Line::raw(rates.as_str()).width() > usize::from(width) && !mixed && width < 44 {
-                    format!("▼{} ▲{}", compact_rate(rx), compact_rate(tx))
-                } else {
-                    rates
-                };
             lines.push(Line::styled(name, t.main()));
             lines.push(Line::styled(rates, t.main()));
+            last_interfaces = 0;
         } else {
             if Line::raw(text.as_str()).width() > usize::from(width) {
                 text = format!("{} {rates}", link.iface);
@@ -237,12 +238,14 @@ fn network_lines(net: &Net, width: u16, height: u16, t: &Theme) -> Vec<Line<'sta
                 };
             }
             lines.push(Line::styled(text, t.main()));
+            last_interfaces = 1;
         }
     }
     if let Some(peer) = &net.peer {
         let name = peer.hostname.as_deref().unwrap_or(&peer.ip);
         if lines.len() < room {
             lines.push(Line::styled(format!("peer {name}"), t.main()));
+            last_interfaces = 0;
         } else if let Some(last) = lines.last_mut() {
             let suffix = format!(" · peer {name}");
             if last.width() + Line::raw(suffix.as_str()).width() <= usize::from(width) {
@@ -252,6 +255,7 @@ fn network_lines(net: &Net, width: u16, height: u16, t: &Theme) -> Vec<Line<'sta
     }
     if management && lines.len() < room {
         let mut text = String::new();
+        last_interfaces = 0;
         for iface in net.other.iter().filter(|i| i.up) {
             let piece = format!(
                 "{} ▼{} ▲{}",
@@ -268,15 +272,31 @@ fn network_lines(net: &Net, width: u16, height: u16, t: &Theme) -> Vec<Line<'sta
                     text.push(' ');
                 }
                 text.push_str(&piece);
+                omitted -= 1;
+                last_interfaces += 1;
             }
         }
         if text.is_empty() {
             text = net.other.iter().find(|i| i.up).unwrap().iface.clone();
+            omitted -= 1;
+            last_interfaces = 1;
         }
         lines.push(Line::styled(text, t.main()));
     }
     if !down.is_empty() && lines.len() < room {
         lines.push(Line::styled(format!("down: {down}"), t.inactive()));
+        last_interfaces = 0;
+    }
+    if omitted > 0
+        && let Some(last) = lines.last_mut()
+    {
+        let suffix = format!(" +{omitted} more");
+        if last.width() + Line::raw(suffix.as_str()).width() <= usize::from(width) {
+            last.spans.push(Span::styled(suffix, t.inactive()));
+        } else {
+            omitted += last_interfaces;
+            *last = Line::styled(format!("+{omitted} more"), t.inactive());
+        }
     }
     if lines.is_empty() {
         lines.push(Line::styled("no network interfaces", t.inactive()));
@@ -411,7 +431,7 @@ fn thermals(f: &mut Frame, area: Rect, th: &Thermal, alerts: &[&Alert], t: &Them
     }
     sensors.sort_by(|a, b| b.temp_c.total_cmp(&a.temp_c));
     let mut lines = Vec::new();
-    let mut first = if let Some(hottest) = sensors.first() {
+    let first = if let Some(hottest) = sensors.first() {
         Line::from(vec![
             Span::styled(format!("hottest {} ", hottest.name), t.main()),
             temperature(hottest.temp_c, th, t),
@@ -419,15 +439,6 @@ fn thermals(f: &mut Frame, area: Rect, th: &Thermal, alerts: &[&Alert], t: &Them
     } else {
         Line::styled("sensors n/a", t.inactive())
     };
-    if !th.unreadable_sensors.is_empty() {
-        let unreadable = Span::styled(
-            format!(" · {} unreadable", th.unreadable_sensors.len()),
-            t.inactive(),
-        );
-        if first.width() + unreadable.width() <= usize::from(inner.width) {
-            first.spans.push(unreadable);
-        }
-    }
     lines.push(first);
     let mut selected = Line::default();
     for sensor in sensors.iter().skip(1).filter(|s| {
@@ -462,7 +473,20 @@ fn thermals(f: &mut Frame, area: Rect, th: &Thermal, alerts: &[&Alert], t: &Them
     // Keep the fan row when there is room beyond the hottest sensor.
     if inner.height > 1 {
         lines.truncate(usize::from(inner.height - 1));
-        lines.push(Line::styled(format!("fan {fans} rpm"), t.main()));
+        let mut fan = Line::styled(format!("fan {fans} rpm"), t.main());
+        if !th.unreadable_sensors.is_empty() {
+            for label in ["unreadable", "n/a"] {
+                let suffix = Span::styled(
+                    format!(" · {} {label}", th.unreadable_sensors.len()),
+                    t.inactive(),
+                );
+                if fan.width() + suffix.width() <= usize::from(inner.width) {
+                    fan.spans.push(suffix);
+                    break;
+                }
+            }
+        }
+        lines.push(fan);
     }
     f.render_widget(Paragraph::new(lines), inner);
     let critical = draw::tab(
@@ -788,7 +812,8 @@ mod tests {
         }
         assert!(!rendered.contains("down:"));
         let rows = network_lines(&n, 20, 6, &Theme::off());
-        assert!(rows.iter().any(|l| l.to_string().contains("enP7s7")));
+        assert!(rows.iter().any(|line| line.to_string() == "enP7s7 ▼1K ▲2K"));
+        assert_eq!(rows.last().unwrap().to_string(), "+1 more");
     }
 
     #[test]
@@ -842,38 +867,95 @@ mod tests {
             }
             assert!(text(&terminal).contains("peer peer"));
         }
-        // With less width and no spare rows, speed goes before the transport label.
+        // With less width, the redundant transport label goes before the speed.
         let rows = network_lines(&n, 32, 4, &Theme::off());
-        assert_eq!(rows[0].to_string(), "enP2p1s0f0np0 ▼218M ▲231M rdma");
+        assert_eq!(rows[0].to_string(), "enP2p1s0f0np0 200G ▼218M ▲231M");
         let rows = network_lines(&n, 27, 4, &Theme::off());
         assert_eq!(rows[0].to_string(), "enP2p1s0f0np0 ▼218M ▲231M");
         assert!(rows[2].to_string().contains("peer peer"));
     }
 
     #[test]
-    fn thermal_unreadable_count_only_appears_when_the_first_line_fits() {
+    fn loaded_links_keep_speed_and_report_omitted_active_interfaces() {
+        for rdma in [true, false] {
+            let mut n = net();
+            for (link, name) in n
+                .links
+                .iter_mut()
+                .filter(|l| l.up)
+                .zip(["enP2p1s0f0np0", "enp1s0f0np0"])
+            {
+                link.iface = name.into();
+                link.rx_bytes_per_s = Val::Ok(228.0 * 1024.0 * 1024.0);
+                link.tx_bytes_per_s = Val::Ok(228.0 * 1024.0 * 1024.0);
+                link.rdma_rx_bytes_per_s = if rdma {
+                    link.rx_bytes_per_s.clone()
+                } else {
+                    Val::na("unavailable")
+                };
+                link.rdma_tx_bytes_per_s = link.rdma_rx_bytes_per_s.clone();
+            }
+            n.other = ["enP7s7", "tailscale0", "wlP9s9f0"]
+                .into_iter()
+                .map(|iface| NetIface {
+                    iface: iface.into(),
+                    kind: "management".into(),
+                    up: true,
+                    rx_bytes_per_s: Val::Ok(14.0 * 1024.0),
+                    tx_bytes_per_s: Val::Ok(86.0 * 1024.0),
+                })
+                .collect();
+            let rows = network_lines(&n, 33, 4, &Theme::off());
+            assert_eq!(rows[0].to_string(), "enP2p1s0f0np0 200G ▼228M ▲228M");
+            assert!(rows[1].to_string().contains("200G"));
+            assert_eq!(rows[2].to_string(), "peer peer");
+            assert_eq!(rows[3].to_string(), "enP7s7 ▼14K ▲86K +2 more");
+            assert!(rows.iter().all(|line| line.width() <= 33));
+        }
+    }
+
+    #[test]
+    fn overflow_replacement_counts_the_interfaces_it_replaces() {
+        let mut n = net();
+        n.links.retain(|l| l.up);
+        n.peer = None;
+        let rows = network_lines(&n, 16, 1, &Theme::off());
+        assert_eq!(rows[0].to_string(), "+2 more");
+        let rows = network_lines(&n, 32, 1, &Theme::off());
+        assert_eq!(rows[0].to_string(), "cx0 200G ▼4K ▲8K rdma +1 more");
+    }
+
+    #[test]
+    fn thermal_unreadable_count_uses_the_fan_line_and_compact_fallback() {
+        let t = Theme::default_truecolor();
         for readable in [false, true] {
             let mut th = thermal();
             th.unreadable_sensors = vec!["mt7925_phy0".into()];
-            let expected = if readable {
-                "hottest mlx5 asic 64°C"
-            } else {
+            if !readable {
                 th.sensors.clear();
-                "sensors n/a"
-            };
-            let full = format!("{expected} · 1 unreadable");
-            let width = full.chars().count() as u16 + 2;
-            for (width, fits) in [(width, true), (width - 1, false)] {
+            }
+            for (width, suffix) in [
+                (40, " · 1 unreadable"),
+                (29, " · 1 unreadable"),
+                (28, " · 1 n/a"),
+                (27, " · 1 n/a"),
+                (22, " · 1 n/a"),
+                (21, ""),
+            ] {
                 let mut terminal = Terminal::new(TestBackend::new(width, 6)).unwrap();
                 terminal
-                    .draw(|f| thermals(f, f.area(), &th, &[], &Theme::off()))
+                    .draw(|f| thermals(f, f.area(), &th, &[], &t))
                     .unwrap();
                 let buffer = terminal.backend().buffer();
                 let first: String = (0..width).map(|x| buffer[(x, 1)].symbol()).collect();
-                assert!(first.contains(expected), "{first}");
-                assert_eq!(first.contains(" · 1 unreadable"), fits, "{first}");
-                if !fits {
-                    assert!(!first.contains("unreadable"), "{first}");
+                assert!(!first.contains(" · "), "{first}");
+                let fan_y = if readable { 3 } else { 2 };
+                let fan: String = (1..width - 1)
+                    .map(|x| buffer[(x, fan_y)].symbol())
+                    .collect();
+                assert_eq!(fan.trim_end(), format!("fan 1200 rpm{suffix}"));
+                if !suffix.is_empty() {
+                    assert_eq!(buffer[(13, fan_y)].fg, t.inactive().fg.unwrap());
                 }
             }
         }

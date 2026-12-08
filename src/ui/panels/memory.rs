@@ -44,7 +44,8 @@ fn headroom(m: &Memory, width: u16, t: &Theme) -> Line<'static> {
     let l = &m.ledger;
     let unaccounted_style =
         if u128::from(l.unaccounted_bytes.unsigned_abs()) * 20 > u128::from(m.total_bytes) {
-            t.level(Level::Warn)
+            t.seg(Seg::Unaccounted)
+                .add_modifier(ratatui::style::Modifier::BOLD)
         } else {
             t.seg(Seg::Unaccounted)
         };
@@ -127,11 +128,15 @@ fn headroom(m: &Memory, width: u16, t: &Theme) -> Line<'static> {
                 local_time(low.at_unix_ms),
             )),
         ),
-        format!(
-            " · swap {}/{}",
-            compact_bytes(m.swap_used_bytes),
-            compact_bytes(m.swap_total_bytes),
-        ),
+        if m.swap_used_bytes == 0 {
+            format!(
+                " · swap {}/{}",
+                compact_bytes(m.swap_used_bytes),
+                compact_bytes(m.swap_total_bytes),
+            )
+        } else {
+            String::new()
+        },
         format!(" · {coverage}"),
     ];
     let mut used = spans.iter().map(Span::width).sum::<usize>() + Line::raw(&oom).width();
@@ -198,11 +203,21 @@ pub fn memory(f: &mut Frame, area: Rect, m: &Memory, h: &History, alerts: &[&Ale
             val(&m.pressure.some_avg10, |v| format!("{v:.1}")),
             val(&m.pressure.full_avg10, |v| format!("{v:.1}")),
         );
-        let pressure = format!(
-            "{psi} · swap ▲{} ▼{}",
-            throughput(&m.pressure.swap_in_bytes_per_s),
-            throughput(&m.pressure.swap_out_bytes_per_s),
-        );
+        let pressure = if m.swap_used_bytes > 0 {
+            format!(
+                "{psi} · swap {}/{} ▲{} ▼{}",
+                compact_bytes(m.swap_used_bytes),
+                compact_bytes(m.swap_total_bytes),
+                throughput(&m.pressure.swap_in_bytes_per_s),
+                throughput(&m.pressure.swap_out_bytes_per_s),
+            )
+        } else {
+            format!(
+                "{psi} · swap ▲{} ▼{}",
+                throughput(&m.pressure.swap_in_bytes_per_s),
+                throughput(&m.pressure.swap_out_bytes_per_s),
+            )
+        };
         for text in [pressure, psi] {
             let content = Line::styled(text, t.main());
             let tab_width = content.width() + 2;
@@ -317,7 +332,11 @@ pub fn memory(f: &mut Frame, area: Rect, m: &Memory, h: &History, alerts: &[&Ale
             row,
             label,
             &value,
-            t.seg(seg),
+            if seg == Seg::Free {
+                t.main()
+            } else {
+                t.seg(seg)
+            },
             t.outline(BoxKind::Mem, level),
             (
                 if i == 0 { '├' } else { '─' },
@@ -387,6 +406,16 @@ mod tests {
     }
 
     fn render(width: u16, height: u16, m: &Memory, alerts: &[&Alert]) -> Buffer {
+        render_with_theme(width, height, m, alerts, &Theme::off())
+    }
+
+    fn render_with_theme(
+        width: u16,
+        height: u16,
+        m: &Memory,
+        alerts: &[&Alert],
+        t: &Theme,
+    ) -> Buffer {
         let mut h = History::default();
         for series in [
             &mut h.mem_gpu_frac,
@@ -398,7 +427,7 @@ mod tests {
         }
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|f| memory(f, f.area(), m, &h, alerts, &Theme::off()))
+            .draw(|f| memory(f, f.area(), m, &h, alerts, t))
             .unwrap();
         terminal.backend().buffer().clone()
     }
@@ -466,6 +495,48 @@ mod tests {
                         .chars()
                         .any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn unused_label_and_value_are_readable_without_brightening_the_bar() {
+        let t = Theme::default_truecolor();
+        let buffer = render_with_theme(200, 8, &sample(), &[], &t);
+        let divider = row(&buffer, 2);
+        let unused = divider[..divider.find("unused").unwrap()].chars().count() as u16;
+        let cache = divider[..divider.find("cache").unwrap()].chars().count() as u16;
+        // The divider uses the same title styling for every measured label.
+        assert_eq!(buffer[(unused, 2)].style(), buffer[(cache, 2)].style());
+        assert_eq!(buffer[(unused, 2)].fg, t.title().fg.unwrap());
+        let value = (150..199)
+            .find(|&x| buffer[(x, 2)].symbol() == "2")
+            .unwrap();
+        assert_eq!(buffer[(value, 2)].fg, t.main().fg.unwrap());
+        assert_ne!(buffer[(value, 2)].fg, t.seg(Seg::Free).fg.unwrap());
+        let free = (1..199).find(|&x| buffer[(x, 1)].symbol() == "·").unwrap();
+        assert_eq!(buffer[(free, 1)].fg, t.seg(Seg::Free).fg.unwrap());
+    }
+
+    #[test]
+    fn residual_is_neutral_with_bold_emphasis_only_above_five_percent() {
+        let t = Theme::default_truecolor();
+        let mut m = sample();
+        for (residual, bold) in [(4 << 30, false), (8 << 30, true), (-(8 << 30), true)] {
+            m.ledger.unaccounted_bytes = residual;
+            let line = headroom(&m, 300, &t);
+            let span = line
+                .spans
+                .iter()
+                .find(|span| span.content.contains("unaccounted"))
+                .unwrap();
+            assert_eq!(span.style.fg, t.graph_text().fg);
+            assert_ne!(span.style.fg, t.hi().fg);
+            assert_eq!(span.style.add_modifier.contains(Modifier::BOLD), bold);
+            if residual > 0 {
+                let buffer = render_with_theme(200, 8, &m, &[], &t);
+                let x = (1..199).find(|&x| buffer[(x, 1)].symbol() == "?").unwrap();
+                assert_eq!(buffer[(x, 1)].fg, t.graph_text().fg.unwrap());
             }
         }
     }
@@ -587,6 +658,27 @@ mod tests {
             assert!(top.contains(text));
         }
         assert!(row(&render(80, 8, &sample(), &[]), 0).contains("mem"));
+    }
+
+    #[test]
+    fn occupied_swap_is_in_the_header_once_even_when_traffic_is_zero() {
+        let mut m = sample();
+        m.swap_used_bytes = 779 << 20;
+        for width in [120, 200, 300] {
+            let buffer = render(width, 8, &m, &[]);
+            let top = row(&buffer, 0);
+            assert!(top.contains("swap 779M/16.0G ▲0 B/s ▼0 B/s"), "{top}");
+            assert!(!row(&buffer, 6).contains("swap"));
+            let panel = (0..8).map(|y| row(&buffer, y)).collect::<String>();
+            assert_eq!(panel.matches("swap").count(), 1);
+        }
+        m.swap_used_bytes = 0;
+        assert!(row(&render(200, 8, &m, &[]), 0).contains("swap ▲0 B/s ▼0 B/s"));
+        assert!(
+            headroom(&m, 300, &Theme::off())
+                .to_string()
+                .contains("swap 0B/16.0G")
+        );
     }
 
     #[test]

@@ -143,6 +143,7 @@ pub(super) fn error_name(kind: io::ErrorKind) -> &'static str {
         io::ErrorKind::PermissionDenied => "permission_denied",
         io::ErrorKind::ConnectionRefused => "connection_refused",
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => "timed_out",
+        io::ErrorKind::Interrupted => "interrupted",
         _ => "other",
     }
 }
@@ -153,6 +154,7 @@ fn error_kind(name: &str) -> io::ErrorKind {
         "permission_denied" => io::ErrorKind::PermissionDenied,
         "connection_refused" => io::ErrorKind::ConnectionRefused,
         "timed_out" => io::ErrorKind::TimedOut,
+        "interrupted" => io::ErrorKind::Interrupted,
         _ => io::ErrorKind::Other,
     }
 }
@@ -295,6 +297,23 @@ impl Host for FixtureHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_kinds_round_trip_through_recording_names() {
+        for kind in [
+            io::ErrorKind::NotFound,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::Interrupted,
+        ] {
+            assert_eq!(error_kind(error_name(kind)), kind);
+        }
+        assert_eq!(
+            error_kind(error_name(io::ErrorKind::WouldBlock)),
+            io::ErrorKind::TimedOut
+        );
+    }
     #[test]
     fn metadata_and_directory_fallback() {
         let dir = tempfile::tempdir().unwrap();
