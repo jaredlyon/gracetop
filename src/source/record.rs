@@ -1293,8 +1293,8 @@ mod tests {
         assert_eq!(
             redactor.file(
                 path,
-                "0::/lxc.payload.cs275/user.slice/private.service\n\
-                 0::/user.slice/user-1000.slice/user@1000.service/app.slice/waffle-feed.service\n\
+                "0::/machine.slice/example-project/user.slice/private.service\n\
+                 0::/user.slice/user-1000.slice/user@1000.service/app.slice/example-feed.service\n\
                  5:cpu,cpuacct:/private-project/private.service\n"
             ),
             "0::/\n0::/\n5:cpu,cpuacct:/\n"

@@ -58,7 +58,7 @@ Palette: Gruvbox
 Palette source: https://github.com/morhetz/gruvbox
 Palette license: MIT/X11 (declared in the upstream README)
 Palette author: Author: morhetz <morhetz@gmail.com>
-License copy: LICENSES/gruvbox-MIT-X11.txt (complete upstream README and source author notice; upstream has no separate LICENSE file)
+License copy: LICENSES/gruvbox-MIT-X11.txt (complete MIT permission and warranty terms, upstream licensing declaration and source author notice; upstream has no separate LICENSE file)
 Modifications by gracetop: None.
 
 File: themes/tokyo-night.theme

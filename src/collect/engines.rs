@@ -726,8 +726,8 @@ mod tests {
     use crate::source::FsStat;
     use std::cell::RefCell;
 
-    // The values/labels below were read from the live waffle-spark vLLM endpoint.
-    const VLLM: &str = "# HELP vllm:num_requests_running Running requests\nvllm:num_requests_running{engine=\"0\",model_name=\"qbench-g-flash-tp2\"} 8.0\nvllm:num_requests_waiting{engine=\"0\",model_name=\"qbench-g-flash-tp2\"} 0.0\nvllm:kv_cache_usage_perc{engine=\"0\",model_name=\"qbench-g-flash-tp2\"} 0.2442400202548738\nvllm:prompt_tokens_total{engine=\"0\",model_name=\"qbench-g-flash-tp2\"} 29251.0\nvllm:generation_tokens_total{engine=\"0\",model_name=\"qbench-g-flash-tp2\"} 1.07248e+06\n";
+    // The values below were read from a live vLLM endpoint; identifiers are neutral.
+    const VLLM: &str = "# HELP vllm:num_requests_running Running requests\nvllm:num_requests_running{engine=\"0\",model_name=\"example-model\"} 8.0\nvllm:num_requests_waiting{engine=\"0\",model_name=\"example-model\"} 0.0\nvllm:kv_cache_usage_perc{engine=\"0\",model_name=\"example-model\"} 0.2442400202548738\nvllm:prompt_tokens_total{engine=\"0\",model_name=\"example-model\"} 29251.0\nvllm:generation_tokens_total{engine=\"0\",model_name=\"example-model\"} 1.07248e+06\n";
 
     #[derive(Default)]
     struct Fake {
@@ -807,7 +807,7 @@ mod tests {
         let first = collector.prometheus_engine("vllm", 8000, VLLM, 1000);
         assert_eq!(first.running, Val::Ok(8));
         assert_eq!(first.waiting, Val::Ok(0));
-        assert_eq!(first.model.as_deref(), Some("qbench-g-flash-tp2"));
+        assert_eq!(first.model.as_deref(), Some("example-model"));
         assert!((first.kv_cache_pct.get().expect("KV gauge") - 24.42400202548738).abs() < 1e-9);
         assert_eq!(first.gen_tokens_per_s, Val::na("warming up"));
         let second = collector.prometheus_engine(
@@ -851,7 +851,7 @@ mod tests {
             let mut host = Fake::default();
             host.bodies.insert(
                 (8000, "/metrics".into()),
-                VLLM.replace("qbench-g-flash-tp2", LABEL),
+                VLLM.replace("example-model", LABEL),
             );
             if let Some(body) = response {
                 host.bodies.insert((8000, "/v1/models".into()), body);
@@ -880,7 +880,7 @@ mod tests {
             );
             host.bodies.insert(
                 (8000, "/metrics".into()),
-                VLLM.replace("qbench-g-flash-tp2", "replacement"),
+                VLLM.replace("example-model", "replacement"),
             );
             collector.sample(
                 &host,
@@ -969,7 +969,7 @@ mod tests {
                 assert_eq!(
                     rows[0].model.as_deref(),
                     Some(if tick < 4 {
-                        "qbench-g-flash-tp2"
+                        "example-model"
                     } else {
                         "served/model"
                     }),
@@ -1198,7 +1198,7 @@ mod tests {
             peak_gpu_bytes: None,
             container: Some(Container {
                 id: "abcdef123456".into(),
-                name: Some("qbench-flash".into()),
+                name: Some("example-container".into()),
             }),
             engine: Some(kind.into()),
             hints: Vec::new(),
@@ -1219,7 +1219,7 @@ mod tests {
         let engines = EngineCollector::new().sample(&host, &ctx, &procs);
         assert_eq!(engines[0].port, 8000);
         assert_eq!(engines[0].pid, Some(42));
-        assert_eq!(engines[0].container.as_deref(), Some("qbench-flash"));
+        assert_eq!(engines[0].container.as_deref(), Some("example-container"));
 
         procs[2].container.as_mut().unwrap().name = None;
         let engines = EngineCollector::new().sample(&host, &ctx, &procs);
@@ -1428,8 +1428,8 @@ mod tests {
                 .insert(format!("/proc/{pid}/fd/7"), format!("socket:[{inode}]"));
         }
         host.files.insert("/proc/net/tcp".into(),
-            "0: 0100007F:2328 00000000:0000 0A 0:0 00:0 0 1000 0 555\n1: 0264A8C0:2328 00000000:0000 0A 0:0 00:0 0 1000 0 666".into());
-        host.docker = Some(r#"[{"Id":"abcdef123456","Ports":[{"Type":"tcp","IP":"192.168.100.2","PublicPort":9001}]}]"#.into());
+            "0: 0100007F:2328 00000000:0000 0A 0:0 00:0 0 1000 0 555\n1: 020200C0:2328 00000000:0000 0A 0:0 00:0 0 1000 0 666".into());
+        host.docker = Some(r#"[{"Id":"abcdef123456","Ports":[{"Type":"tcp","IP":"192.0.2.2","PublicPort":9001}]}]"#.into());
         for port in [9000, 9001] {
             host.bodies.insert((port, "/metrics".into()), VLLM.into());
         }

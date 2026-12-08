@@ -42,7 +42,7 @@ impl Default for Val<u64> {
     }
 }
 
-/// Parse "Key:   123 kB" style files (/proc/meminfo, /proc/<pid>/status) into key -> first number.
+/// Parse "Key:   123 kB" style files (`/proc/meminfo`, `/proc/<pid>/status`) into key -> first number.
 /// Values keep the file's unit (kB stays kB).
 pub fn parse_kv_numbers(text: &str) -> BTreeMap<String, u64> {
     text.lines()

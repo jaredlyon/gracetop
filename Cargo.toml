@@ -2,7 +2,7 @@
 name = "gracetop"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.88"
 description = "Read-only terminal monitor for NVIDIA GB10 / DGX Spark unified memory"
 license = "Apache-2.0"
 repository = "https://github.com/jaredlyon/gracetop"
@@ -36,6 +36,8 @@ inherits = "release"
 
 [package.metadata.deb]
 maintainer = "Jared Lyon <jaredalyon@gmail.com>"
+copyright = "2026, Jared Lyon <jaredalyon@gmail.com>"
+license-file = ["LICENSE", "0"]
 section = "utils"
 depends = "$auto"
 extended-description = """A read-only Linux terminal monitor for NVIDIA GB10 and DGX Spark.

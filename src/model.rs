@@ -314,7 +314,7 @@ pub struct Thermal {
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Sensor {
-    /// ACPI zone name ("TGPU", "TSOC", ...) or hwmon "<name> <label>" ("nvme composite", "mlx5 asic").
+    /// ACPI zone name ("TGPU", "TSOC", ...) or hwmon `<name> <label>` ("nvme composite", "mlx5 asic").
     pub name: String,
     pub temp_c: f64,
 }
@@ -364,7 +364,7 @@ pub struct Filesystem {
 #[derive(Serialize, Clone, Debug)]
 pub struct Process {
     pub pid: u32,
-    /// /proc/<pid>/stat field 22; with pid forms the process identity.
+    /// `/proc/<pid>/stat` field 22; with pid forms the process identity.
     pub start_ticks: u64,
     pub user: String,
     /// comm

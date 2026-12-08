@@ -1,4 +1,4 @@
-Name:	smbd[192.168.1.
+Name:	smbd[192.0.2.12
 Umask:	0002
 State:	S (sleeping)
 Tgid:	4183590
