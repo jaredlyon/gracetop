@@ -90,6 +90,39 @@ cargo build --release --locked
 ./target/release/gracetop
 ```
 
+## Optional data sources
+
+Press `h` for the current snapshot's **missing data** section: unavailable
+metrics with a known remedy. Other unsupported or temporarily unavailable
+measurements still show `n/a`; see [METRICS.md](METRICS.md).
+gracetop never installs dependencies, loads drivers, changes permissions, or
+runs the commands below. These are optional, manual administrator choices.
+
+| Data | Optional source or access |
+| --- | --- |
+| GPU metrics | Install your distribution's NVIDIA driver, which supplies `libnvidia-ml.so.1` (NVML). Host panels work without it. The library is in versioned driver packages on Ubuntu, not a stable `libnvidia-ml1` package. |
+| Container names and published engine ports | Docker socket access; an administrator can use `sudo usermod -aG docker "$USER"`, then re-login. **Docker-group access is root-equivalent.** A missing name does not prove a permission failure, so it is not reported as one in help. |
+| SMART health and root-only CPU frequency reads | Run `sudo "$(command -v gracetop)"` (the full path also works for `~/.local/bin` installs). Root is not required for normal monitoring; gracetop never elevates itself. |
+| GB10 system power | The third-party, out-of-tree [spbm kernel driver](https://github.com/antheas/spark_hwmon) requires root to install/load. It is untested on Gigabyte AI TOP ATOM. gracetop automatically reads its `sys_total`, `soc_pkg` and `dc_input` hwmon rails when available. NVML reports GPU power only. |
+
+### SMART permissions: a udev group is not enough
+
+An opt-in `nvme-read` group/udev rule granting read access to `/dev/nvme0`
+**does not unlock gracetop's SMART health reads**, so no such rule is recommended
+here. gracetop currently attempts SMART only when its effective UID is zero.
+It opens the controller read-only and issues `NVME_IOCTL_ADMIN_CMD` with Get Log
+Page (opcode `0x02`, SMART log `0x02`), rather than invoking `nvme-cli` or
+`smartmontools`.
+
+In [Linux 7.0's `nvme_cmd_allowed`](https://github.com/torvalds/linux/blob/v7.0/drivers/nvme/host/ioctl.c#L18-L94),
+controller admin commands (`ns == NULL`) require `CAP_SYS_ADMIN`, except a
+limited set of Identify commands. Get Log Page is not an exception: file mode
+`0640` and group membership alone are insufficient. Do not grant
+`CAP_SYS_ADMIN` to gracetop as a workaround; it is a broad privilege.
+NVMe controller access with the required privilege also allows admin commands
+that can modify the drive, even when the device was opened read-only.
+Use `sudo "$(command -v gracetop)"` only if you accept running the monitor as root.
+
 ## Usage
 
 ```sh
