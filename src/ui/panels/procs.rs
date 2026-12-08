@@ -113,13 +113,17 @@ pub fn engines(f: &mut Frame, area: Rect, e: &[Engine], h: &History, t: &Theme) 
         if legacy && show_run {
             available -= run_width;
         }
-        let container = engine.container.as_deref().map(|container| {
-            if container.chars().count() > 12 {
-                format!("  [{container:.11}…]")
-            } else {
-                format!("  [{container}]")
-            }
-        });
+        let container = engine
+            .container
+            .as_deref()
+            .filter(|_| !legacy)
+            .map(|container| {
+                if container.chars().count() > 12 {
+                    format!("  [{container:.11}…]")
+                } else {
+                    format!("  [{container}]")
+                }
+            });
         let show_container = container
             .as_ref()
             .is_some_and(|text| Line::from(text.as_str()).width() <= available);
@@ -198,6 +202,9 @@ pub fn engines(f: &mut Frame, area: Rect, e: &[Engine], h: &History, t: &Theme) 
         );
         x += 16;
         engine_piece(f, row, &mut x, rate, t.main());
+        if legacy && let Some(container) = &engine.container {
+            engine_piece(f, row, &mut x, format!("  [{container}]"), t.main());
+        }
     }
 }
 
@@ -546,7 +553,8 @@ pub fn processes(
                 };
                 mini_graph(f.buffer_mut(), cell, samples, Grad::Process, t);
             } else if index == 1 || index == 2 {
-                let tail = if index == 2 && Line::from(base_name).width() > usize::from(cell.width)
+                let tail = if index == 2
+                    && Line::from(base_name).width() > usize::from(cell.width.saturating_sub(1))
                 {
                     rank
                 } else {
@@ -697,6 +705,55 @@ mod tests {
             let rendered = row(terminal.backend().buffer(), 2);
             assert!(rendered.contains(name), "{rendered}");
             assert!(rendered.contains("curran-n…"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn exact_width_process_names_keep_distinct_ranks_when_suffixes_overflow() {
+        let mut p = [
+            process(7, "worker00", Some(Val::Ok(4 << 30)), Val::Ok(0.0), 2 << 30),
+            process(8, "worker01", Some(Val::Ok(4 << 30)), Val::Ok(0.0), 2 << 30),
+        ];
+        for with_container in [false, true] {
+            for process in &mut p {
+                process.container = with_container.then(|| Container {
+                    id: "abcdef".into(),
+                    name: Some("inference".into()),
+                });
+            }
+            let mut terminal = Terminal::new(TestBackend::new(101, 5)).unwrap();
+            terminal
+                .draw(|f| {
+                    processes(
+                        f,
+                        f.area(),
+                        &p,
+                        &ProcView::default(),
+                        &History::default(),
+                        &[],
+                        20,
+                        &Theme::off(),
+                    )
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let headings = row(buf, 1);
+            let name_start = headings.find("NAME").unwrap();
+            assert_eq!(headings.find("CPU%").unwrap() - name_start, 9);
+            let name_x = headings[..name_start].chars().count();
+            let expected = if with_container {
+                ["work…r00", "work…r01"]
+            } else {
+                ["worker00", "worker01"]
+            };
+            for (i, expected) in expected.into_iter().enumerate() {
+                let name: String = row(buf, i as u16 + 2)
+                    .chars()
+                    .skip(name_x)
+                    .take(8)
+                    .collect();
+                assert_eq!(name, expected);
+            }
         }
     }
 
@@ -1012,6 +1069,49 @@ mod tests {
         assert!(row(buf, 2).contains("ollama:11434 idle"));
         assert!(row(buf, 3).contains("ollama:11435 loaded: qwen 1.0 GiB"));
         assert_eq!(engines_height(&[]), 0);
+    }
+
+    #[test]
+    fn comfyui_keeps_legacy_throughput_and_full_trailing_container() {
+        let mut e = engine("comfyui");
+        e.running = Val::na("not exposed");
+        e.waiting = Val::na("not exposed");
+        e.kv_cache_pct = Val::na("not exposed");
+        e.gen_tokens_per_s = Val::na("not exposed");
+        e.container = Some("long-container-name".into());
+        let samples = VecDeque::from([21.0; 32]);
+        let mut h = History::default();
+        h.engine_gen_tps
+            .insert((8000, "comfyui".into()), samples.clone());
+        let t = Theme::off();
+        let (samples, _) = autoscale(&samples, visible_samples(16, &t), 1.0);
+        let mut graph = Buffer::empty(Rect::new(0, 0, 16, 1));
+        mini_graph(
+            &mut graph,
+            Rect::new(0, 0, 16, 1),
+            &samples,
+            Grad::Download,
+            &t,
+        );
+        let graph = row(&graph, 0);
+        for width in [80, 157, 200] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 3)).unwrap();
+            terminal
+                .draw(|f| engines(f, f.area(), std::slice::from_ref(&e), &h, &t))
+                .unwrap();
+            let rendered: String = (1..width - 1)
+                .map(|x| terminal.backend().buffer()[(x, 1)].symbol())
+                .collect();
+            let container = if width == 80 {
+                ""
+            } else {
+                "  [long-container-name]"
+            };
+            assert_eq!(
+                rendered.trim_end(),
+                format!("comfyui:8000   KV n/a  run n/a wait n/a  {graph} n/a tok/s{container}")
+            );
+        }
     }
 
     #[test]
