@@ -75,7 +75,7 @@ impl CpuCollector {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     Val::from(read_khz(host, &format!("{root}/cpufreq/scaling_cur_freq")))
                 }
-                Err(_) => Val::na("idle"),
+                Err(error) => Val::na(freq_error(error)),
             };
             cores.push(Core {
                 id,
@@ -131,13 +131,11 @@ impl CpuCollector {
                 },
                 avg_freq_mhz: freq_sum.checked_div(freq_count).map_or_else(
                     || {
-                        if members.iter().any(
-                            |core| matches!(&core.freq_mhz, Val::Unavailable(reason) if reason == "idle"),
-                        ) {
-                            Val::na("idle")
-                        } else {
-                            Val::na("not supported")
-                        }
+                        let reason = members.iter().find_map(|core| match &core.freq_mhz {
+                            Val::Unavailable(reason) if reason != "idle" => Some(reason.as_str()),
+                            _ => None,
+                        });
+                        Val::na(reason.unwrap_or("idle"))
                     },
                     |f| Val::Ok(f as u32),
                 ),
@@ -228,12 +226,19 @@ fn core_kind(text: &str) -> Option<String> {
 }
 
 fn read_khz(host: &dyn Host, path: &str) -> Result<u32, String> {
-    let text = host.read(path).map_err(|error| match error.kind() {
+    let text = host.read(path).map_err(freq_error)?;
+    parse_khz(&text)
+}
+
+fn freq_error(error: io::Error) -> String {
+    match error.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted => {
+            "idle".into()
+        }
         io::ErrorKind::PermissionDenied => "needs root".into(),
         io::ErrorKind::NotFound => "not supported".into(),
         _ => error.to_string(),
-    })?;
-    parse_khz(&text)
+    }
 }
 
 fn parse_khz(text: &str) -> Result<u32, String> {
@@ -386,14 +391,23 @@ mod tests {
 
         host.0
             .insert("/proc/stat".into(), "cpu 1 0 0 5\ncpu0 1 0 0 5".into());
-        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::PermissionDenied] {
+        for (kind, reason) in [
+            (io::ErrorKind::WouldBlock, "idle".to_string()),
+            (io::ErrorKind::TimedOut, "idle".to_string()),
+            (io::ErrorKind::Interrupted, "idle".to_string()),
+            (io::ErrorKind::PermissionDenied, "needs root".to_string()),
+            (
+                io::ErrorKind::Other,
+                io::Error::from(io::ErrorKind::Other).to_string(),
+            ),
+        ] {
             host.1.insert(
                 "/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_avg_freq".into(),
                 kind,
             );
             let sample = collector.sample(&host, &ctx);
-            assert_eq!(sample.cores[0].freq_mhz, Val::na("idle"));
-            assert_eq!(sample.clusters[0].avg_freq_mhz, Val::na("idle"));
+            assert_eq!(sample.cores[0].freq_mhz, Val::na(&reason));
+            assert_eq!(sample.clusters[0].avg_freq_mhz, Val::na(&reason));
             assert_eq!(sample.clusters[0].freq_cores, 0);
         }
 
@@ -404,8 +418,62 @@ mod tests {
         );
         let sample = collector.sample(&host, &ctx);
         assert_eq!(sample.cores[0].freq_mhz, Val::na("needs root"));
-        assert_eq!(sample.clusters[0].avg_freq_mhz, Val::na("not supported"));
+        assert_eq!(sample.clusters[0].avg_freq_mhz, Val::na("needs root"));
         assert_eq!(sample.clusters[0].freq_cores, 0);
+    }
+
+    #[test]
+    fn unmeasured_cluster_keeps_first_non_idle_frequency_reason() {
+        let cfg = Config::default();
+        let ctx = Ctx {
+            now_unix_ms: 0,
+            dt_secs: None,
+            cfg: &cfg,
+        };
+        let mut host = FakeHost(
+            BTreeMap::from([(
+                "/proc/stat".into(),
+                "cpu 3 0 0 15\ncpu0 1 0 0 5\ncpu1 1 0 0 5\ncpu2 1 0 0 5".into(),
+            )]),
+            BTreeMap::new(),
+        );
+        let other = io::Error::from(io::ErrorKind::Other).to_string();
+        for (kinds, expected) in [
+            (
+                [
+                    io::ErrorKind::WouldBlock,
+                    io::ErrorKind::PermissionDenied,
+                    io::ErrorKind::Other,
+                ],
+                "needs root",
+            ),
+            (
+                [
+                    io::ErrorKind::Other,
+                    io::ErrorKind::PermissionDenied,
+                    io::ErrorKind::WouldBlock,
+                ],
+                other.as_str(),
+            ),
+            (
+                [
+                    io::ErrorKind::WouldBlock,
+                    io::ErrorKind::TimedOut,
+                    io::ErrorKind::Interrupted,
+                ],
+                "idle",
+            ),
+        ] {
+            for (id, kind) in kinds.into_iter().enumerate() {
+                host.1.insert(
+                    format!("/sys/devices/system/cpu/cpu{id}/cpufreq/cpuinfo_avg_freq"),
+                    kind,
+                );
+            }
+            let sample = CpuCollector::new().sample(&host, &ctx);
+            assert_eq!(sample.clusters[0].avg_freq_mhz, Val::na(expected));
+            assert_eq!(sample.clusters[0].freq_cores, 0);
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::collect::{
@@ -9,7 +9,7 @@ use crate::collect::{
 };
 use crate::config::Config;
 use crate::model::{HISTORY_CAP, History, PROC_HISTORY_CAP, SCHEMA_VERSION, Snapshot};
-use crate::source::{GpuSource, Host};
+use crate::source::{GpuSource, Host, TickHost};
 
 pub struct Sampler {
     host: Box<dyn Host>,
@@ -29,6 +29,8 @@ pub struct Sampler {
     fixed_dt: Option<f64>,
     last_unix_ms: Option<u64>,
     last_dt_ms: Option<u64>,
+    read_backoff: HashMap<String, (u64, std::io::ErrorKind)>,
+    mono_ms: u64,
 }
 
 impl Sampler {
@@ -51,6 +53,8 @@ impl Sampler {
             fixed_dt: None,
             last_unix_ms: None,
             last_dt_ms: None,
+            read_backoff: HashMap::new(),
+            mono_ms: 0,
         }
     }
 
@@ -108,6 +112,7 @@ impl Sampler {
                 .unwrap_or_else(|| now.duration_since(last).as_secs_f64())
         });
         self.last_dt_ms = dt_secs.map(|dt| (dt * 1000.0).round() as u64);
+        self.mono_ms = self.mono_ms.saturating_add(self.last_dt_ms.unwrap_or(0));
         self.last_tick = Some(now);
         let wall_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -125,7 +130,8 @@ impl Sampler {
             dt_secs,
             cfg: &self.cfg,
         };
-        let host = self.host.as_ref();
+        let memo = TickHost::new(self.host.as_ref(), &mut self.read_backoff, self.mono_ms);
+        let host = &memo;
         let raw = self.gpu.sample();
         let (gpu, alloc, gpu_alerts) = self.gpu_collector.sample(&raw, &ctx);
         let (memory, mut alerts) = self.memory.sample(host, &ctx, &alloc);
@@ -283,6 +289,10 @@ fn push_rate(
 mod tests {
     use std::io;
     use std::time::Duration;
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
 
     use super::*;
     use crate::model::{Engine, Level, NetLink, Process, Val};
@@ -390,6 +400,209 @@ mod tests {
             busy,
             available_kib,
         })
+    }
+
+    struct CountingHwmonHost {
+        reads: Rc<RefCell<HashMap<String, usize>>>,
+        temperature: Rc<Cell<Option<i64>>>,
+    }
+
+    impl Host for CountingHwmonHost {
+        fn read(&self, path: &str) -> io::Result<String> {
+            *self.reads.borrow_mut().entry(path.to_owned()).or_default() += 1;
+            match path {
+                "/sys/class/hwmon/hwmon2/name" => Ok("nvme".into()),
+                "/sys/class/hwmon/hwmon2/temp1_input"
+                | "/sys/class/nvme/nvme0/hwmon2/temp1_input" => self
+                    .temperature
+                    .get()
+                    .map(|value| value.to_string())
+                    .ok_or_else(|| io::Error::from_raw_os_error(40)),
+                "/sys/class/hwmon/hwmon2/temp2_input" => Err(io::Error::from_raw_os_error(40)),
+                "/proc/diskstats" => {
+                    Ok("259 0 nvme0n1 10 11 1000 13 14 15 2000 17 0 19 20\n".into())
+                }
+                _ => missing(),
+            }
+        }
+        fn list(&self, dir: &str) -> io::Result<Vec<String>> {
+            Ok(match dir {
+                "/sys/class/hwmon" => vec!["hwmon2".into()],
+                "/sys/class/hwmon/hwmon2" => vec!["temp1_input".into()],
+                "/sys/class/nvme/nvme0" => vec!["hwmon2".into()],
+                _ => Vec::new(),
+            })
+        }
+        fn read_link(&self, path: &str) -> io::Result<String> {
+            if path == "/sys/class/hwmon/hwmon2/device" {
+                Ok("../../../nvme/nvme0".into())
+            } else {
+                missing()
+            }
+        }
+        fn statvfs(&self, _: &str) -> io::Result<FsStat> {
+            missing()
+        }
+        fn http_get(&self, _: u16, _: &str, _: Duration) -> io::Result<String> {
+            missing()
+        }
+        fn docker_get(&self, _: &str) -> io::Result<String> {
+            missing()
+        }
+        fn nvme_smart(&self, _: &str) -> io::Result<crate::model::Smart> {
+            missing()
+        }
+        fn euid(&self) -> u32 {
+            1000
+        }
+        fn page_size(&self) -> u64 {
+            4096
+        }
+        fn clock_ticks(&self) -> u64 {
+            100
+        }
+    }
+
+    #[test]
+    fn thermal_and_disk_share_nvme_input_only_within_each_tick() {
+        let reads = Rc::new(RefCell::new(HashMap::new()));
+        let mut sampler = Sampler::new(
+            Box::new(CountingHwmonHost {
+                reads: reads.clone(),
+                temperature: Rc::new(Cell::new(Some(43_500))),
+            }),
+            Box::new(SampleGpu),
+            Config::default(),
+        );
+        for count in 1..=2 {
+            let snapshot = sampler.tick();
+            assert_eq!(snapshot.thermal.sensors[0].temp_c, 43.5);
+            assert_eq!(snapshot.disk.devices[0].temp_c, Val::Ok(43.5));
+            assert_eq!(snapshot.disk.devices[0].smart, Val::na("needs root"));
+            assert_eq!(reads.borrow()["/sys/class/hwmon/hwmon2/temp1_input"], count);
+        }
+    }
+
+    #[test]
+    fn failed_nvme_temperature_backoff_is_shared_and_recovers() {
+        let reads = Rc::new(RefCell::new(HashMap::new()));
+        let temperature = Rc::new(Cell::new(None));
+        let mut sampler = Sampler::new(
+            Box::new(CountingHwmonHost {
+                reads: reads.clone(),
+                temperature: temperature.clone(),
+            }),
+            Box::new(SampleGpu),
+            Config::default(),
+        );
+        sampler.set_fixed_dt(Some(5.0));
+        let start = Instant::now();
+        let paths = [
+            "/sys/class/hwmon/hwmon2/temp1_input",
+            "/sys/class/nvme/nvme0/hwmon2/temp1_input",
+        ];
+        // Replay advances five seconds per tick even without elapsed wall/Instant time.
+        for _ in 0..12 {
+            let snapshot = sampler.tick_at(start);
+            assert!(snapshot.thermal.sensors.is_empty());
+            assert_eq!(snapshot.thermal.unreadable_sensors, ["nvme"]);
+            assert_eq!(snapshot.disk.devices[0].temp_c, Val::na("not supported"));
+            for path in paths {
+                assert_eq!(reads.borrow()[path], 1);
+            }
+            temperature.set(Some(45_000));
+        }
+        let recovered = sampler.tick_at(start);
+        assert_eq!(sampler.mono_ms, 60_000);
+        assert_eq!(recovered.thermal.sensors[0].temp_c, 45.0);
+        assert!(recovered.thermal.unreadable_sensors.is_empty());
+        assert_eq!(recovered.disk.devices[0].temp_c, Val::Ok(45.0));
+        assert!(!sampler.read_backoff.contains_key(paths[0]));
+        assert_eq!(reads.borrow()[paths[0]], 2);
+        sampler.tick_at(start);
+        assert_eq!(reads.borrow()[paths[0]], 3);
+    }
+
+    #[test]
+    fn sensor_retry_uses_elapsed_instants_not_wall_time_and_resets_on_wrap() {
+        let reads = Rc::new(RefCell::new(HashMap::new()));
+        let temperature = Rc::new(Cell::new(None));
+        let make_host = || {
+            Box::new(CountingHwmonHost {
+                reads: reads.clone(),
+                temperature: temperature.clone(),
+            }) as Box<dyn Host>
+        };
+        let mut sampler = Sampler::new(make_host(), Box::new(SampleGpu), Config::default());
+        let start = Instant::now();
+        sampler.tick_at(start);
+        temperature.set(Some(45_000));
+        let before = sampler.tick_at(start + Duration::from_millis(59_999));
+        assert_eq!(sampler.mono_ms, 59_999);
+        assert_eq!(before.thermal.unreadable_sensors, ["nvme"]);
+        assert_eq!(before.disk.devices[0].temp_c, Val::na("not supported"));
+        let recovered = sampler.tick_at(start + Duration::from_secs(60));
+        assert_eq!(recovered.thermal.sensors[0].temp_c, 45.0);
+        assert_eq!(recovered.disk.devices[0].temp_c, Val::Ok(45.0));
+        let path = "/sys/class/hwmon/hwmon2/temp1_input";
+        assert_eq!(reads.borrow()[path], 2);
+        assert!(!sampler.read_backoff.contains_key(path));
+
+        temperature.set(None);
+        sampler.tick_at(start + Duration::from_secs(61));
+        temperature.set(Some(45_000));
+        sampler.reset_sources(make_host(), Box::new(SampleGpu));
+        let reset = sampler.tick_at(start + Duration::from_secs(62));
+        assert_eq!(sampler.mono_ms, 0);
+        assert_eq!(reset.thermal.sensors[0].temp_c, 45.0);
+        assert_eq!(reset.disk.devices[0].temp_c, Val::Ok(45.0));
+    }
+
+    #[test]
+    fn tick_host_backs_off_sensor_paths_but_not_other_reads() {
+        let reads = Rc::new(RefCell::new(HashMap::new()));
+        let host = CountingHwmonHost {
+            reads: reads.clone(),
+            temperature: Rc::new(Cell::new(None)),
+        };
+        let failed_inputs = [
+            "/sys/class/hwmon/hwmon2/temp2_input",
+            "/sys/class/hwmon/hwmon2/fan1_input",
+            "/sys/class/hwmon/hwmon2/power1_input",
+            "/sys/class/thermal/thermal_zone0/temp",
+            "/sys/class/nvme/nvme0/hwmon2/temp1_input",
+        ];
+        let uncached = [
+            "/proc/meminfo",
+            "/sys/class/hwmon/hwmon2/name",
+            "/sys/class/thermal/thermal_zone0/trip_point_0_temp",
+            "/sys/class/thermal/thermal_zone0/device/temp",
+            "/tmp/temp1_input",
+        ];
+        let mut backoff = HashMap::new();
+        for (tick, (mono_ms, count)) in [(0, 1), (5_000, 1), (59_999, 1), (60_000, 2)]
+            .into_iter()
+            .enumerate()
+        {
+            let memo = TickHost::new(&host, &mut backoff, mono_ms);
+            for _ in 0..2 {
+                for path in failed_inputs {
+                    let error = memo.read(path).unwrap_err();
+                    if path.ends_with("temp2_input") && matches!(mono_ms, 0 | 60_000) {
+                        assert_eq!(error.raw_os_error(), Some(40));
+                    }
+                }
+                for path in uncached {
+                    let _ = memo.read(path);
+                }
+            }
+            for path in failed_inputs {
+                assert_eq!(reads.borrow()[path], count);
+            }
+            for path in uncached {
+                assert_eq!(reads.borrow()[path], (tick + 1) * 2);
+            }
+        }
     }
 
     #[test]
