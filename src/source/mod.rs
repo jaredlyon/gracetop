@@ -30,7 +30,7 @@ pub trait Host {
     fn read(&self, path: &str) -> io::Result<String>;
     /// Entry names of a directory, sorted ascending.
     fn list(&self, dir: &str) -> io::Result<Vec<String>>;
-    /// Target of a symlink, e.g. "/proc/123/fd/4" -> "socket:[5555]".
+    /// Target of a symlink, e.g. `/proc/123/fd/4` -> `socket:[5555]`.
     fn read_link(&self, path: &str) -> io::Result<String>;
     fn statvfs(&self, mount: &str) -> io::Result<FsStat>;
     /// HTTP/1.1 GET http://127.0.0.1:{port}{path}. Returns the body for 2xx, Err otherwise.

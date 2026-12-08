@@ -1,5 +1,5 @@
 //! Graph encodings, quantization and meter layout adapted from btop's
-//! src/btop_draw.cpp (https://github.com/aristocratos/btop), Apache-2.0.
+//! src/btop_draw.cpp (<https://github.com/aristocratos/btop>), Apache-2.0.
 
 use std::collections::VecDeque;
 

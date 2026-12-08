@@ -17,7 +17,7 @@ Release from `main`, using a stable `vX.Y.Z` tag matching `Cargo.toml`. Do not m
    ```
 
 3. Enable Actions and artifact attestations for the public repository. Allow the release workflow's requested Contents, ID token and Attestations permissions. No cosign private key or signing secret is needed: GitHub OIDC supplies the short-lived signing identity.
-4. Merge both release workflows and `.github/build-setup.yml` into the default branch, **main**, before the first tag. GitHub only dispatches `workflow_run` workflows already present on the default branch. Protect main and restrict creation of `v*` tags to maintainers; privileged release workflows must never run unreviewed code.
+4. Merge both release workflows and `.github/build-setup.yml` into the default branch, **main**, before the first tag. GitHub only dispatches `workflow_run` workflows already present on the default branch. Repository rulesets protect `main` and restrict creation of `v*` tags to maintainers; keep these protections enabled so privileged release workflows never run unreviewed code.
 5. Ensure your crates.io account owns or can publish `gracetop`, and authenticate locally with `cargo login` (or the configured credential provider). crates.io publication is intentionally manual.
 
 ## Prepare the release
@@ -67,6 +67,15 @@ A release is **not complete** until both workflows succeed and both `.deb` files
 `release.yml` root permission is cargo-dist's `contents:write` (dist 0.34 cannot scope it); the workflow runs only on tag push.
 
 The generated workflow recognizes additional cargo-dist SemVer tag forms, but this project's release procedure and extras gate accept only stable `vX.Y.Z` tags. The separate extras workflow avoids a cargo-dist 0.34 custom-job generation defect (`$/` instead of `./` in reusable workflow paths), preserving one-command regeneration without `allow-dirty`.
+
+### Runner retirement
+
+GitHub's `ubuntu-22.04` and `ubuntu-22.04-arm` runners
+[retire on 2027-04-17](https://github.com/actions/runner-images/issues/14254).
+Before migrating release runners, preserve the glibc 2.35 floor with an
+older-glibc build environment, or explicitly raise and document the runtime
+requirement. Update both `dist-workspace.toml` (then regenerate `release.yml`)
+and `release-extras.yml`; newer runners alone do not preserve compatibility.
 
 ## Verify before announcing
 

@@ -1,7 +1,10 @@
 # gracetop
 
 A read-only, btop-style monitor for DGX Spark / GB10.
-Linux arm64 and x86_64; Rust 1.99 or newer to build.
+Linux arm64 and x86_64; Rust 1.88 or newer to build.
+
+**Tested on:** NVIDIA DGX Spark and Gigabyte AI TOP ATOM (GB10, aarch64).
+x86_64 builds and passes CI, not yet tested on NVIDIA hardware.
 
 Visual style and themes from btop (https://github.com/aristocratos/btop), Apache-2.0;
 gracetop is not affiliated with btop.
@@ -77,13 +80,14 @@ has already been published. Get artifacts from
 - **Debian package:** download the matching `.deb`, then `sudo apt install ./gracetop_*.deb`.
 - **Installer:** download the release's cargo-dist installer, inspect it, then run
   `sh ./gracetop-installer.sh`. It installs into `~/.local/bin`, without sudo.
-- **crates.io:** `cargo install gracetop --locked` (Rust 1.99+).
+- **crates.io:** `cargo install gracetop --locked` (Rust 1.88+).
 - **Homebrew:** `brew install jaredlyon/tap/gracetop` on a supported Linux host.
 
 NVIDIA's driver and NVML are provided by the host, not bundled. Release binaries
-use glibc, not musl. On non-GB10 NVIDIA machines dedicated VRAM is shown separately.
+require **glibc ≥ 2.35 (Ubuntu 22.04 / DGX OS or newer)**, not musl.
+On non-GB10 NVIDIA machines dedicated VRAM is shown separately.
 
-To build from source:
+To build from source, use Rust 1.88 or newer (the minimum supported Rust version):
 
 ```sh
 cargo build --release --locked

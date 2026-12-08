@@ -176,19 +176,19 @@ fn recorded_cx7_links_measure_rdma_beyond_netdev_traffic() {
 
 #[test]
 fn recorded_engine_endpoint_belongs_only_to_the_vllm_head() {
-    let (waffle, _) = replay(Path::new(WAFFLE));
-    assert_eq!(waffle.engines.len(), 1);
-    let engine = &waffle.engines[0];
+    let (head, _) = replay(Path::new(WAFFLE));
+    assert_eq!(head.engines.len(), 1);
+    let engine = &head.engines[0];
     assert_eq!(engine.kind, "vllm");
     assert_eq!(engine.port, 8000);
     let kv = engine.kv_cache_pct.get().expect("vLLM KV cache percentage");
     assert!((0.0..=100.0).contains(&kv), "KV cache {kv}%");
     assert!(matches!(engine.running, Val::Ok(_)));
-    assert_eq!(engine.container.as_deref(), Some("qbench-flash"));
+    assert_eq!(engine.container.as_deref(), Some("example-container"));
     assert!(matches!(engine.gen_tokens_per_s, Val::Ok(_)), "{engine:?}");
-    let (boysen, _) = replay(Path::new(BOYSEN));
+    let (worker, _) = replay(Path::new(BOYSEN));
     assert!(
-        boysen.engines.is_empty(),
+        worker.engines.is_empty(),
         "worker is not an engine endpoint"
     );
 }
@@ -205,7 +205,7 @@ fn recorded_gpu_workers_lead_processes_without_false_loading_copy_hints() {
                 .container
                 .as_ref()
                 .and_then(|container| container.name.as_deref()),
-            Some("qbench-flash"),
+            Some("example-container"),
             "{fixture}"
         );
         assert!(

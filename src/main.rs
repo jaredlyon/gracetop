@@ -13,6 +13,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -37,25 +38,25 @@ use ui::{
     about = "Read-only monitor for NVIDIA GB10 / DGX Spark unified memory"
 )]
 struct Cli {
-    /// Refresh interval in milliseconds
+    /// Refresh interval in milliseconds (100-60000, inclusive)
     #[arg(short = 'i', long, value_name = "MS", value_parser = clap::value_parser!(u64).range(100..=60_000))]
     interval: Option<u64>,
     /// Read configuration from this file
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
-    /// Print one JSON snapshot after two samples, then exit
+    /// Print one JSON snapshot after two samples, then exit; conflicts with --record and --man
     #[arg(long, conflicts_with_all = ["record", "man"])]
     json: bool,
-    /// Record a fixture into an empty or new directory
+    /// Record a fixture into an empty or new directory; conflicts with --json, --replay and --man
     #[arg(long, value_name = "DIR", conflicts_with_all = ["replay", "man"])]
     record: Option<PathBuf>,
-    /// Number of samples to record
+    /// Number of samples to record (at least 1); requires --record
     #[arg(long, value_name = "N", default_value_t = 2, requires = "record", value_parser = clap::value_parser!(u32).range(1..))]
     steps: u32,
-    /// Preserve sensitive host details in recorded fixtures
+    /// Preserve sensitive host details in recorded fixtures; requires --record
     #[arg(long, requires = "record")]
     no_redact: bool,
-    /// Replay a recorded fixture instead of reading the host
+    /// Replay a recorded fixture instead of reading the host; conflicts with --record and --man
     #[arg(long, value_name = "DIR", conflicts_with = "man")]
     replay: Option<PathBuf>,
     /// Select a bundled btop theme
@@ -76,7 +77,7 @@ struct Cli {
     /// Show process CPU usage per core instead of as a share of all CPUs
     #[arg(long)]
     proc_per_core: bool,
-    /// Write the generated man page to stdout, then exit
+    /// Write the generated man page to stdout, then exit; conflicts with --json, --record and --replay
     #[arg(long)]
     man: bool,
 }
@@ -126,7 +127,7 @@ fn main() -> ExitCode {
         }
     };
     match run(&cli, cli.configure(cfg)) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("gracetop: {err}");
             if err
@@ -141,9 +142,9 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: &Cli, mut cfg: Config) -> Result<(), Box<dyn Error>> {
+fn run(cli: &Cli, mut cfg: Config) -> Result<ExitCode, Box<dyn Error>> {
     if let Some(dir) = &cli.record {
-        return record(dir, cli.steps, !cli.no_redact, cfg);
+        return record(dir, cli.steps, !cli.no_redact, cfg).map(|()| ExitCode::SUCCESS);
     }
     let theme = if cli.json {
         None
@@ -182,19 +183,26 @@ fn run(cli: &Cli, mut cfg: Config) -> Result<(), Box<dyn Error>> {
         let mut stdout = io::stdout().lock();
         serde_json::to_writer_pretty(&mut stdout, &snapshot)?;
         writeln!(stdout)?;
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
     // init() installs the terminal-restoring panic hook before enabling raw mode.
     let mut terminal = ratatui::init();
-    let result = tui(
-        &mut terminal,
-        &mut sampler,
-        replay.as_mut(),
-        theme.expect("TUI startup loads a theme"),
-        proc_per_core,
-    );
+    let result = (|| {
+        install_tui_signal_handlers()?;
+        tui(
+            &mut terminal,
+            &mut sampler,
+            replay.as_mut(),
+            theme.expect("TUI startup loads a theme"),
+            proc_per_core,
+        )
+    })();
     ratatui::restore();
-    result
+    // A signal can also interrupt terminal IO, so prefer it over an interrupted-call error.
+    match tui_signal_exit_code() {
+        Some(code) => Ok(code),
+        None => result,
+    }
 }
 
 struct Replay {
@@ -368,29 +376,69 @@ fn prepare_record_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
+static TUI_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn handle_tui_signal(signal: libc::c_int) {
+    TUI_SIGNAL.store(signal, Ordering::Relaxed);
+}
+
+fn install_tui_signal_handlers() -> io::Result<()> {
+    // SAFETY: sigaction is a C struct; its mask is initialized before registration.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = handle_tui_signal as *const () as libc::sighandler_t;
+    // A repeated signal must still terminate if terminal IO blocks graceful cleanup.
+    action.sa_flags = libc::SA_RESETHAND;
+    // SAFETY: action owns a valid mask, and the handler only performs a lock-free atomic store.
+    unsafe {
+        libc::sigemptyset(&mut action.sa_mask);
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            if libc::sigaction(signal, &action, std::ptr::null_mut()) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn tui_signal_exit_code() -> Option<ExitCode> {
+    match TUI_SIGNAL.load(Ordering::Relaxed) {
+        0 => None,
+        signal => Some(ExitCode::from((128 + signal) as u8)),
+    }
+}
+
 fn tui(
     terminal: &mut ratatui::DefaultTerminal,
     sampler: &mut Sampler,
     mut replay: Option<&mut Replay>,
     theme: Theme,
     proc_per_core: bool,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<ExitCode, Box<dyn Error>> {
     let mut app = App::new(theme, proc_per_core);
     let mut tick_started = Instant::now();
     let mut snapshot = sampler.tick();
     loop {
+        if let Some(code) = tui_signal_exit_code() {
+            return Ok(code);
+        }
         terminal
             .draw(|frame| app.draw(frame, &snapshot, sampler.history(), sampler.interval_ms()))?;
         loop {
+            if let Some(code) = tui_signal_exit_code() {
+                return Ok(code);
+            }
             let deadline = tick_started + Duration::from_millis(sampler.interval_ms());
             let now = Instant::now();
             if now >= deadline {
                 break;
             }
-            if event::poll(deadline.saturating_duration_since(now))? {
+            let poll_slice = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(100));
+            if event::poll(poll_slice)? {
                 match event::read()? {
                     Event::Key(key) => match app.on_key(key) {
-                        Action::Quit => return Ok(()),
+                        Action::Quit => return Ok(ExitCode::SUCCESS),
                         Action::Faster => sampler.set_interval_ms(sampler.interval_ms() / 2),
                         Action::Slower => sampler.set_interval_ms(sampler.interval_ms() * 2),
                         Action::None => {}
@@ -412,6 +460,65 @@ fn tui(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tui_signals_return_conventional_exit_codes_without_a_terminal() {
+        assert_eq!(tui_signal_exit_code(), None);
+        for (signal, expected) in [(libc::SIGTERM, 143), (libc::SIGINT, 130)] {
+            handle_tui_signal(signal);
+            assert_eq!(tui_signal_exit_code(), Some(ExitCode::from(expected)));
+        }
+        TUI_SIGNAL.store(0, Ordering::Relaxed);
+        assert_eq!(tui_signal_exit_code(), None);
+    }
+
+    #[test]
+    fn tui_signal_handlers_preserve_hangup_and_allow_forced_exit() {
+        const CHILD_ENV: &str = "GRACETOP_TEST_SIGNAL_HANDLERS";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            // Signal dispositions are process-wide; isolate this test from parallel tests.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::tui_signal_handlers_preserve_hangup_and_allow_forced_exit",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        // SAFETY: this isolated child installs a valid default disposition for SIGHUP.
+        assert_ne!(
+            unsafe { libc::signal(libc::SIGHUP, libc::SIG_DFL) },
+            libc::SIG_ERR
+        );
+        install_tui_signal_handlers().unwrap();
+        for signal in [libc::SIGHUP, libc::SIGTERM, libc::SIGINT] {
+            // SAFETY: sigaction initializes this valid output struct without changing the handler.
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                unsafe { libc::sigaction(signal, std::ptr::null(), &mut action) },
+                0
+            );
+            if signal == libc::SIGHUP {
+                assert_eq!(action.sa_sigaction, libc::SIG_DFL);
+            } else {
+                assert_eq!(
+                    action.sa_sigaction,
+                    handle_tui_signal as *const () as libc::sighandler_t
+                );
+                assert_ne!(action.sa_flags & libc::SA_RESETHAND, 0);
+            }
+        }
+    }
 
     #[test]
     fn cli_enforces_interval_and_recording_boundaries() {

@@ -831,7 +831,7 @@ mod tests {
     }
 
     #[test]
-    fn waffle_link_rates_and_peer_fit_both_network_box_widths() {
+    fn measured_link_rates_and_peer_fit_both_network_box_widths() {
         let mut n = net();
         for (link, name) in n.links.iter_mut().zip([
             "enP2p1s0f1np1",

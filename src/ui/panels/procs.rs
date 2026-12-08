@@ -680,13 +680,13 @@ mod tests {
     fn process_identity_clipping_marks_user_and_preserves_worker_rank() {
         let mut p = process(7, "VLLM::Worker_TP", None, Val::Ok(0.0), 0);
         p.cmd = "VLLM::Worker_TP0 --worker".into();
-        p.user = "curran-neptuneops".into();
+        p.user = "example-operator".into();
         p.engine = Some("vllm".into());
         p.container = Some(Container {
             id: "abcdef".into(),
-            name: Some("qbench-flash".into()),
+            name: Some("example-container".into()),
         });
-        for (width, name) in [(101, "VLLM::W…TP0"), (112, "VLLM::Worker_TP0 [qbe…")] {
+        for (width, name) in [(101, "VLLM::W…TP0"), (112, "VLLM::Worker_TP0 [exa…")] {
             let mut terminal = Terminal::new(TestBackend::new(width, 5)).unwrap();
             terminal
                 .draw(|f| {
@@ -704,7 +704,7 @@ mod tests {
                 .unwrap();
             let rendered = row(terminal.backend().buffer(), 2);
             assert!(rendered.contains(name), "{rendered}");
-            assert!(rendered.contains("curran-n…"), "{rendered}");
+            assert!(rendered.contains("example-…"), "{rendered}");
         }
     }
 
@@ -872,9 +872,9 @@ mod tests {
         p[1].engine = Some("vllm".into());
         p[1].container = Some(Container {
             id: "abcdef".into(),
-            name: Some("QBench".into()),
+            name: Some("example-container".into()),
         });
-        p[0].user = "Jared".into();
+        p[0].user = "Operator".into();
         for (sort, expected) in [
             (SortKey::Footprint, vec![30, 40, 20, 10]),
             (SortKey::Gpu, vec![30, 10, 20, 40]),
@@ -919,9 +919,9 @@ mod tests {
             }
         }
         for (filter, expected) in [
-            ("QBEnch", vec![30]),
+            ("EXAmple-container", vec![30]),
             ("VLLM", vec![30]),
-            ("JARED", vec![40]),
+            ("OPERATOR", vec![40]),
             ("/bin/fast", vec![10]),
             ("HIDDEN", vec![20]),
             ("missing", vec![]),
@@ -939,7 +939,7 @@ mod tests {
             );
         }
         let view = ProcView {
-            filter: "QBENCH".into(),
+            filter: "EXAMPLE-CONTAINER".into(),
             editing_filter: true,
             ..Default::default()
         };
@@ -958,8 +958,8 @@ mod tests {
                 )
             })
             .unwrap();
-        assert!(row(terminal.backend().buffer(), 0).contains("filter:QBENCH▏"));
-        assert!(row(terminal.backend().buffer(), 2).contains("QBench"));
+        assert!(row(terminal.backend().buffer(), 0).contains("filter:EXAMPLE-CONTAINER▏"));
+        assert!(row(terminal.backend().buffer(), 2).contains("gpu vllm [example-con…"));
         assert!(!row(terminal.backend().buffer(), 3).contains("hidden"));
     }
 
