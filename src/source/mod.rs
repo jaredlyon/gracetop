@@ -49,29 +49,67 @@ pub trait Host {
     }
 }
 
-/// Shares hwmon input reads (including failures) between collectors for one tick.
+pub(crate) const FAILED_SENSOR_RETRY_MS: u64 = 60_000;
+
+/// Shares sensor reads per tick and backs off failed paths across ticks.
 pub(crate) struct TickHost<'a> {
     inner: &'a dyn Host,
     inputs: RefCell<HashMap<String, io::Result<String>>>,
+    read_backoff: RefCell<&'a mut HashMap<String, (u64, io::ErrorKind)>>,
+    mono_ms: u64,
 }
 
 impl<'a> TickHost<'a> {
-    pub(crate) fn new(inner: &'a dyn Host) -> Self {
+    pub(crate) fn new(
+        inner: &'a dyn Host,
+        read_backoff: &'a mut HashMap<String, (u64, io::ErrorKind)>,
+        mono_ms: u64,
+    ) -> Self {
         Self {
             inner,
             inputs: RefCell::new(HashMap::new()),
+            read_backoff: RefCell::new(read_backoff),
+            mono_ms,
         }
     }
 }
 
 impl Host for TickHost<'_> {
     fn read(&self, path: &str) -> io::Result<String> {
-        if !path.starts_with("/sys/class/hwmon/") || !path.ends_with("_input") {
+        let sensor_path = ((path.starts_with("/sys/class/hwmon/")
+            || (path.starts_with("/sys/class/nvme/") && path.contains("/hwmon")))
+            && path.ends_with("_input"))
+            || path
+                .strip_prefix("/sys/class/thermal/thermal_zone")
+                .and_then(|zone| zone.strip_suffix("/temp"))
+                .is_some_and(|zone| !zone.contains('/'));
+        if !sensor_path {
             return self.inner.read(path);
         }
         let mut inputs = self.inputs.borrow_mut();
         if !inputs.contains_key(path) {
-            inputs.insert(path.to_owned(), self.inner.read(path));
+            let mut backoff = self.read_backoff.borrow_mut();
+            if let Some(&(retry_at, kind)) = backoff.get(path)
+                && retry_at > self.mono_ms
+            {
+                return Err(kind.into());
+            }
+            let result = self.inner.read(path);
+            match &result {
+                Ok(_) => {
+                    backoff.remove(path);
+                }
+                Err(error) => {
+                    backoff.insert(
+                        path.to_owned(),
+                        (
+                            self.mono_ms.saturating_add(FAILED_SENSOR_RETRY_MS),
+                            error.kind(),
+                        ),
+                    );
+                }
+            }
+            inputs.insert(path.to_owned(), result);
         }
         match &inputs[path] {
             Ok(value) => Ok(value.clone()),

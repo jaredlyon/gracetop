@@ -29,6 +29,7 @@ does not remove it from the snapshot.
   operating system or source; it can vary by host and includes permission errors.
   `"not supported"` often also means missing or malformed input, not a proven
   hardware limitation. Missing observations must not be interpreted as healthy.
+  The recording codec preserves `Interrupted` errors as `interrupted` for replay.
 - Reads are sequential, not an atomic host-wide snapshot. GPU accounting and
   host counters can change between reads.
 
@@ -286,8 +287,9 @@ can count tunnel traffic alongside underlying traffic.
 The NET text shows both `rdma` and `eth` RX/TX rates at inner widths ≥44 cells
 when they fit. Narrower views select RDMA independently for RX and TX when
 known, otherwise netdev. Rows can expand onto two lines when height permits.
-An overwide link line drops its trailing `rdma`/`eth` source words before
-falling back to dropping nominal speed; fitting dual-domain lines are unchanged.
+Only an overwide compact same-source link line drops its trailing `rdma`/`eth`
+source words before falling back to dropping nominal speed. Mixed-source and
+dual-domain lines retain their source labels.
 When active (up) links or interfaces are omitted for lack of rows, the last
 visible line ends with ` +N more` (N omitted active interfaces; down ports are
 not counted) if it fits; otherwise that line is replaced by `+N more`.
@@ -340,14 +342,22 @@ fields. It is not a complete drive-health assessment or a failure prediction.
 
 Readable thermal-zone `temp` and hwmon `temp{n}_input` temperatures are polled
 each sampler tick; NVMe temperatures have no separate slower polling interval.
-A failed or unparsable temperature read backs off by path for 60 seconds
-(`FAILED_SENSOR_RETRY_MS = 60_000`), keeping its sensor name in
-`thermal.unreadable_sensors` during backoff. The next successful read clears
-that failure entry. Within each tick, reads whose path starts with
-`/sys/class/hwmon/` and ends with `_input` share a memoized result, including
-errors: thermal and disk collection therefore read a shared NVMe temperature
-path at most once that tick. The memo is discarded before the next tick;
-other paths pass through unchanged.
+Sensor-file reads share a host-layer, path-keyed read-error backoff across all
+collectors, including thermal and disk. It covers `/sys/class/hwmon/` paths
+ending in `_input`, `/sys/class/thermal/thermal_zone*/temp`, and
+`/sys/class/nvme/` paths containing `/hwmon` and ending in `_input` (the NVMe
+hwmon fallback). An I/O error delays the next underlying read for 60 seconds
+(`FAILED_SENSOR_RETRY_MS = 60_000`), returning the saved error kind during
+backoff. Deadlines use monotonic elapsed sampler time, measured with `Instant`
+live and advanced by recorded tick intervals in replay, not wall-clock time.
+A successful read clears the path's backoff entry; replay wrap or a source
+change resets the backoff and elapsed clock.
+Within each tick, those same sensor paths share a memoized result, including
+errors: thermal and disk therefore read a shared NVMe temperature path at most
+once that tick. The memo is discarded before the next tick; other paths pass
+through unchanged. Failed or unparsable temperatures are listed in
+`thermal.unreadable_sensors`, including during read-error backoff. Parse
+failures after a successful read do not trigger backoff.
 
 | Shown name | JSON path | Exact source / formula / units | Missing behavior / limits |
 | --- | --- | --- | --- |
@@ -470,8 +480,9 @@ The TUI's NAME base uses the first space-delimited token of `P.cmd` (argv0)
 instead of `P.name` only when the latter is exactly 15 characters and argv0
 starts with it, recovering kernel-truncated comm names. Engine/container
 suffixes are appended to that base before clipping. NAME and USER overflow
-with a trailing `…` filling their column, rather than silent clipping; if the
-NAME base ends in a digit, NAME preserves its last three characters after the
+with a trailing `…` filling their column, rather than silent clipping. Only
+when the NAME base itself is clipped (including space reserved for the overflow
+`…`) and ends in a digit does NAME preserve its last three characters after the
 ellipsis instead (for example `VLLM::W…TP0`). JSON name/user values are unchanged.
 
 **Container names require existing access to `/var/run/docker.sock`.** gracetop
