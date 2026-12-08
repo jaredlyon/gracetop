@@ -273,7 +273,7 @@ impl App {
         );
         let scroll = match self.overlay {
             Some(Overlay::Help) => {
-                panels::help_overlay(f, area, &mut self.overlay_offset, &self.theme)
+                panels::help_overlay(f, area, Some(s), &mut self.overlay_offset, &self.theme)
             }
             Some(Overlay::Thermal) => panels::thermal_overlay(
                 f,
@@ -309,7 +309,7 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
-    fn snapshot() -> Snapshot {
+    pub(super) fn snapshot() -> Snapshot {
         let gib = 1 << 30;
         Snapshot {
             schema_version: SCHEMA_VERSION,

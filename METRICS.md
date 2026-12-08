@@ -33,6 +33,11 @@ does not remove it from the snapshot.
 - Reads are sequential, not an atomic host-wide snapshot. GPU accounting and
   host counters can change between reads.
 
+The `h` help overlay's **missing data** section lists currently unavailable
+metrics with known remedies. See [README › Optional data sources](README.md#optional-data-sources)
+for manual setup and its privilege/security implications; gracetop never installs
+or configures those sources itself.
+
 ## Header and snapshot envelope
 
 | Shown name | JSON path | Source, calculation and units | Missing behavior |
