@@ -16,6 +16,7 @@ use crate::source::Host;
 pub struct EngineCollector {
     last_probe: Option<u64>,
     cached: BTreeMap<u16, Engine>,
+    trtllm_ports: BTreeSet<u16>,
     unprobed: BTreeMap<u16, u8>,
     next_port: Option<u16>,
     tokens: BTreeMap<u16, TokenCounters>,
@@ -331,11 +332,29 @@ impl EngineCollector {
     }
 
     fn probe(&mut self, probe: &Probe<'_>, now: u64) -> io::Result<Option<Engine>> {
+        let result = self.probe_engine(probe, now);
+        match &result {
+            Ok(Some(engine)) if engine.kind == "trtllm" => {
+                self.trtllm_ports.insert(probe.port);
+            }
+            Ok(Some(_)) => {
+                self.trtllm_ports.remove(&probe.port);
+            }
+            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                self.trtllm_ports.remove(&probe.port);
+            }
+            _ => {}
+        }
+        result
+    }
+
+    fn probe_engine(&mut self, probe: &Probe<'_>, now: u64) -> io::Result<Option<Engine>> {
         let known = self
             .cached
             .get(&probe.port)
             .map(|engine| engine.kind.clone());
         if let Some(kind) = &known
+            && (kind == "trtllm" || !self.trtllm_ports.contains(&probe.port))
             && self
                 .tokens
                 .get(&probe.port)
@@ -395,7 +414,10 @@ impl EngineCollector {
             .filter(|id| !id.is_empty())
             .map(sanitize);
         let owned_by = card.and_then(|card| card.get("owned_by")?.as_str());
-        let stale_trtllm = owned_by.is_none() && known.as_deref() == Some("trtllm");
+        if owned_by == Some("tensorrt_llm") {
+            self.trtllm_ports.insert(probe.port);
+        }
+        let stale_trtllm = owned_by.is_none() && self.trtllm_ports.contains(&probe.port);
         if owned_by == Some("tensorrt_llm") || stale_trtllm {
             let engine = match probe
                 .get("/prometheus/metrics")
@@ -428,7 +450,7 @@ impl EngineCollector {
                 return Ok(Some(engine));
             }
         }
-        if !stale_trtllm {
+        if !self.trtllm_ports.contains(&probe.port) {
             for (path, expected) in [("/v1/metrics", Some("nim")), ("/metrics", None)] {
                 match probe.get(path).map(|text| parse_metrics(&text)) {
                     Ok(metrics) => {
@@ -1571,6 +1593,86 @@ mod tests {
                     .any(|(_, path)| path == "/metrics")
             );
         }
+    }
+
+    #[test]
+    fn trtllm_metrics_protection_survives_row_eviction_until_connection_refusal() {
+        let cfg = Config::default();
+        let mut host = Fake::default();
+        host.bodies.insert(
+            (8000, "/v1/models".into()),
+            r#"{"data":[{"id":"trt/model","owned_by":"tensorrt_llm"}]}"#.into(),
+        );
+        let mut collector = EngineCollector::new();
+        let rows = collector.sample(
+            &host,
+            &Ctx {
+                now_unix_ms: 0,
+                dt_secs: None,
+                cfg: &cfg,
+            },
+            &[],
+        );
+        assert_eq!(rows[0].kind, "trtllm");
+        host.bodies.clear();
+        host.errors
+            .insert((8000, "/v1/models".into()), io::ErrorKind::TimedOut);
+        for tick in 1..=3 {
+            let rows = collector.sample(
+                &host,
+                &Ctx {
+                    now_unix_ms: tick * 5000,
+                    dt_secs: None,
+                    cfg: &cfg,
+                },
+                &[],
+            );
+            assert!(rows.is_empty());
+            assert!(collector.trtllm_ports.contains(&8000));
+            assert!(!collector.backoff.contains_key(&8000));
+        }
+        assert!(!host.calls.borrow().iter().any(|(port, path)| {
+            *port == 8000 && (path == "/metrics" || path == "/v1/metrics")
+        }));
+        host.errors.insert(
+            (8000, "/v1/models".into()),
+            io::ErrorKind::ConnectionRefused,
+        );
+        let rows = collector.sample(
+            &host,
+            &Ctx {
+                now_unix_ms: 20_000,
+                dt_secs: None,
+                cfg: &cfg,
+            },
+            &[],
+        );
+        assert!(rows.is_empty());
+        assert!(!collector.trtllm_ports.contains(&8000));
+        host.errors.clear();
+        host.bodies.insert(
+            (8000, "/v1/models".into()),
+            r#"{"data":[{"id":"replacement/model","owned_by":"vllm"}]}"#.into(),
+        );
+        host.bodies.insert((8000, "/metrics".into()), VLLM.into());
+        let rows = collector.sample(
+            &host,
+            &Ctx {
+                now_unix_ms: 25_000,
+                dt_secs: None,
+                cfg: &cfg,
+            },
+            &[],
+        );
+        assert_eq!(rows[0].kind, "vllm");
+        assert_eq!(rows[0].model.as_deref(), Some("replacement/model"));
+        assert!(!collector.trtllm_ports.contains(&8000));
+        assert!(
+            host.calls
+                .borrow()
+                .iter()
+                .any(|(port, path)| *port == 8000 && path == "/metrics")
+        );
     }
 
     #[test]
