@@ -101,8 +101,8 @@ or hardware fault. Likewise, “loading copy?” does not prove waste or a leak.
 
 Other collection settings: `interval_ms = 1000`, `engine_ports = []`,
 `engine_probe_timeout_ms = 200`, `engine_period_ms = 5000`. The default engine
-ports are 8000, 11434, 8080, 30000, and 8188. Thermal, busy-core, SMART and
-residual thresholds are not configurable. Only `interval_ms` has explicit range
+ports are 8000, 11434, 8080, 30000, 8188, 1234, 8355, 8123, 9931, and 13305.
+Thermal, busy-core, SMART and residual thresholds are not configurable. Only `interval_ms` has explicit range
 validation in `Config::load`; other threshold values are accepted as supplied.
 
 ## Memory
@@ -384,18 +384,88 @@ overlay also repeats disk temperature and SMART fields documented above.
 
 ## Engines
 
-Endpoints are **GET `http://127.0.0.1:{port}` only**. Identification tries
-`/metrics` (vllm:, sglang:, llamacpp:, trtllm signatures), `/api/ps` (Ollama
-`models` array), then `/system_stats` (ComfyUI `system` property). Known kinds
-use their appropriate endpoint on later probes. Default and configured ports
-are supplemented by listening sockets linked from GPU processes' `/proc/{pid}/fd`
-(or another process in the same container) to `/proc/net/tcp{,6}` (`0A` state,
-wildcard or loopback bindings) and wildcard/loopback TCP `PublicPort` mappings
-in Docker `GET /containers/json` over `/var/run/docker.sock`.
+Engine discovery uses **HTTP GETs only**, normally to `127.0.0.1:{port}`.
+Default and configured ports are supplemented by listening sockets linked from
+GPU processes' `/proc/{pid}/fd` (or another process in the same container) to
+`/proc/net/tcp{,6}` (`0A` state, wildcard or loopback bindings), and TCP
+`PublicPort` mappings in Docker `GET /containers/json` over `/var/run/docker.sock`.
+Docker bindings with IP `""`, `0.0.0.0`, `::`, `127.0.0.1`, or
+`::ffff:127.0.0.1` are probed through `127.0.0.1`. A Docker port published on
+another specific IP is probed **at that IP only if the same IP:port is a LISTEN
+socket on this host and the port's owner came from that binding's container**.
+If a wildcard/loopback socket already supplies the owner, probe `127.0.0.1`
+instead. Traffic **never leaves this machine**. A loopback mapping wins when
+both kinds of binding publish the same port. Specific-IP discovery needs Docker's
+userland-proxy listener; it cannot find such a publish with
+`userland-proxy=false`. Fixtures and recordings key HTTP bodies by port, not IP.
+
+Default ports, in configuration order: **8000, 11434, 8080, 30000, 8188, 1234,
+8355, 8123, 9931, 13305**. These cover common vLLM/TRT-LLM/NIM/Dynamo, Ollama,
+llama.cpp, SGLang, ComfyUI, LM Studio/mistral.rs, Spark TRT-LLM deployments,
+current llama.cpp, and Lemonade ports; a port number alone never identifies an
+engine. `engine_ports` adds ports rather than replacing these defaults.
+
+### Identification and passive-only limits
+
+Known Prometheus kinds use their appropriate endpoint on later probes:
+`trtllm` → `/prometheus/metrics`, `nim` → `/v1/metrics`, and the other Prometheus
+kinds → `/metrics`. An unsuccessful or no-longer-matching scrape falls through
+to full identification unless the error is terminal. Full identification tries:
+
+1. `/v1/models`, retaining the first `data[0].id` and `data[0].owned_by`.
+   HTTP 401/404 and malformed bodies do not themselves identify an engine.
+   Connection refusal or interruption aborts this step's probe; a timeout or
+   WouldBlock does not: continue identification without an ID/ownership marker.
+   A `/v1/models` timeout alone never hides an otherwise detected engine or
+   triggers port backoff.
+2. If `owned_by` is `tensorrt_llm`, scrape `/prometheus/metrics` for TRT-LLM.
+   Keep a `trtllm` row with the model even without metrics. **Never GET
+   `/metrics` on this identified TRT-LLM port:** trtllm-serve's endpoint is a
+   JSON iteration-stats queue that drains on read, not a passive Prometheus
+   scrape. Missing Prometheus metrics yield `"enable return_perf_metrics"`.
+   If the cached kind is `trtllm` but `/v1/models` supplies no ownership marker,
+   retain that kind only when `/prometheus/metrics` still matches. Otherwise
+   skip both `/v1/metrics` and `/metrics` and continue with the non-metrics
+   checks below: a replacement service can be found, or the old row expires
+   under the three-miss rule.
+3. `/v1/metrics`: any metric in the `nim` table below identifies NIM, including
+   older unprefixed metrics and newer backend-prefixed metrics.
+4. `/metrics`: match parsed metric-name prefixes, not comments or arbitrary
+   substrings, in precedence order `dynamo_frontend_` → `dynamo`, `lemonade_` →
+   `lemonade`, `mistralrs_` → `mistralrs`, `trtllm_` or `trtllm:` → `trtllm`,
+   `sglang:` → `sglang`, `llamacpp:` → `llamacpp`, `vllm:` → `vllm`.
+5. Without recognized metrics, llama.cpp or SGLang's `/v1/models` ownership
+   marker still gives a kind and model row. Metrics show `"start with --metrics"`
+   for `llamacpp` and `"start with --enable-metrics"` for `sglang`.
+6. LM Studio's native `/api/v1/models` `models[]` with a `loaded_instances`
+   array identifies `lmstudio`. Read loaded model IDs from
+   `models[].loaded_instances[].id`. If v1 fails non-terminally or returns 200
+   without that schema, use `/api/v0/models` `data[]` entries with
+   `state == "loaded"` and their `id`. Join loaded IDs with `", "` for
+   `E.model`; no loaded IDs means `null`. An OpenAI ownership marker does not
+   identify LM Studio.
+7. Ollama `/api/ps`, identified by a `models` array.
+8. ComfyUI `/system_stats`, identified by a `system` property; `/queue` supplies
+   running and waiting workflow counts.
+9. Otherwise, a port associated with a GPU process that returned a nonempty
+   `/v1/models` ID gets an `openai` row with that model. A port present only in
+   the default/configured list cannot receive this generic fallback.
+
+Outside the `/v1/models` exceptions above and the served-model refresh below,
+connection refusal, timeout/WouldBlock, or interruption aborts identification
+for that port; other endpoint errors advance to the next applicable step.
+No inference, generation health check, POST, or model-load endpoint is used.
+**Ollama and LM Studio have no supported passive request/KV/token metrics**:
+Ollama shows resident models and sizes, LM Studio shows loaded model IDs only.
+Loaded models do not imply running inference. Open WebUI's bundled-Ollama
+container can publish only its UI port (8080/12000), not Ollama's 11434;
+gracetop cannot discover the internal Ollama unless its API is published.
+Triton is not supported.
 
 Defaults: probes every 5000 ms, per HTTP request timeout 200 ms, total HTTP
-probe-loop budget 400 ms. A timed-out port backs off for 60 seconds; refused
-ports are retried next period. Docker discovery is separate from that HTTP loop
+probe-loop budget 400 ms. A timed-out port backs off for 60 seconds (except
+`/v1/models` timeouts); refused ports are retried next period.
+Docker discovery is separate from that HTTP loop
 and can have its own one-second socket deadline. Engines are cached between
 probes; exhausting the loop budget can retain old, unprobed results for fewer
 than three probe periods. Three consecutive unprobed periods expire a cached
@@ -403,35 +473,44 @@ engine; probe order rotates to avoid starving later ports. A failed probe
 generally removes its row rather than returning an unavailable engine.
 An absent row does not prove no engine runs.
 
-In the table `E` means `engines[]`. Prometheus metrics come from `/metrics`.
-Running/waiting gauges are **summed** across labelled engine series; KV uses the
-**maximum**. Token rates sum deltas of matching labelled counter series.
+In the table `E` means `engines[]`. Running/waiting gauges are **summed** across
+labelled engine series; KV uses the **maximum**, except for mistral.rs's derived
+block ratio below. Token rates sum deltas of matching labelled counter series.
 Alternate names are tried in the listed order, first present name wins.
 Invalid/nonfinite samples are skipped. Counts are gauge sums cast to `u32`;
-KV fractions are multiplied by 100 without clamping. Model selection is the
-first parsed `model_name` label, not a per-model breakdown; it also keys the
-served-model lookup below.
+KV fractions are multiplied by 100 without clamping. Model-label selection is
+the first parsed `model_name`, not a per-model breakdown.
 
 | Shown name | JSON path | Source / formula / units | Unavailability / limits |
 | --- | --- | --- | --- |
-| Engine kind | `E.kind` | Endpoint identification above; vllm, sglang, llamacpp, trtllm, ollama, comfyui | Failed discovery → no row. Heuristic, not executable verification. |
+| Engine kind | `E.kind` | Endpoint identification above: `vllm`, `sglang`, `llamacpp`, `trtllm`, `ollama`, `comfyui`, `lmstudio`, `nim`, `dynamo`, `mistralrs`, `lemonade`, `openai` | Failed discovery → no row. Heuristic, not executable verification. |
 | `kind:port` | `E.port` | Probed TCP port number | Always present per row; not a process ID. |
-| Model | `E.model` | When a Prometheus `model_name` label exists, GET `/v1/models` on the same port and use sanitized nonempty `data[0].id`; on failure, shorten and sanitize the metrics label | `null` if the metrics label is absent or for Ollama/ComfyUI. HF cache segments `models--org--name` become `org/name` (preserving later `--`); other paths use the last nonempty component, bare labels stay unchanged. Multiple labelled models are not separate rows. |
-| `run` / `wait` | `E.running`, `E.waiting` | Sum of each selected running/waiting gauge across label sets; ComfyUI `/queue` lengths `queue_running`, `queue_pending` | Missing gauge/invalid queue → `"not supported"`; Ollama always unsupported. Loaded models are not running requests. |
-| `KV …%` | `E.kv_cache_pct` | Maximum of the selected fraction gauge across label sets ×100, percent | Missing → `"not supported"`; Ollama/ComfyUI unsupported. Not total GPU memory usage. |
+| Model | `E.model` | Sanitized nonempty `/v1/models` `data[0].id` for identified kinds; Prometheus `model_name` label is the fallback when the model API is refused/unavailable. LM Studio uses the loaded IDs above | `null` when neither source supplies a model, and for Ollama/ComfyUI. HF cache label segments `models--org--name` become `org/name` (preserving later `--`); other labels that are paths use the last nonempty component, bare labels stay unchanged. Multiple labelled models are not separate rows. |
+| `run` / `wait` | `E.running`, `E.waiting` | Sum of each selected running/waiting gauge across label sets; ComfyUI `/queue` lengths `queue_running`, `queue_pending` | Missing gauge/invalid queue → `"not supported"`; Ollama, LM Studio and generic `openai` unsupported. See enablement reasons below. |
+| `KV …%` | `E.kv_cache_pct` | Selected fraction gauge maximum ×100; mistral.rs uses summed used blocks / summed total blocks ×100 when total >0 | Missing/invalid → `"not supported"`; Ollama/LM Studio/ComfyUI/generic `openai` unsupported. Not total GPU memory usage. |
 | `… tok/s` (generation); prompt throughput (JSON-only) | `E.prompt_tokens_per_s`, `E.gen_tokens_per_s` | Sum of per-series counter deltas below ×1000 / elapsed milliseconds between probes | Missing counter → `"not supported"`; first probe, changed series/kind/model, any series reset, or nonpositive elapsed → `"warming up"`. These average between probes, not sampler ticks or per-request latency. |
 | `loaded: name size` / `idle` | `E.loaded_models[].name`, `.size_bytes` | Ollama `/api/ps` `models[].name`, `models[].size`, bytes | Missing name/size omits item. Empty models is a detected idle Ollama, not an absent endpoint; `size_vram` is not used. Other kinds return empty list. |
 | Owner PID (JSON-only) | `E.pid` | Listening-socket association to a GPU process (directly or through a process in the same container); otherwise Docker-public-port matching GPU process with largest known GPU bytes; otherwise any process tagged with the same engine kind, preferring known/larger GPU allocation, then lower PID | `null` without an association; a CPU-only tagged process can be selected by the final fallback, which is not proof of socket ownership. |
 | `[container]` | `E.container` | Associated process container name, fallback 12-character ID | `null` without associated container; Docker naming requires socket access. |
 
-The served id or shortened fallback is cached per port while that engine remains
-cached. A changed metrics model label triggers another `/v1/models` lookup;
-failed/malformed/empty responses keep the fallback without retrying every tick;
-timed-out or budget-interrupted lookups are not cached and retry on the next probe.
-A lookup failure never triggers the port's timeout backoff, so it does not remove
-an otherwise detected engine.
+Without metrics, all five running/waiting/KV/prompt-rate/generation-rate fields
+use the exact reason `"start with --metrics"` for `llamacpp`,
+`"start with --enable-metrics"` for `sglang`, or
+`"enable return_perf_metrics"` for `trtllm`. Other unsupported/missing metric
+fields use `"not supported"`; unknown is never replaced with zero.
 
-Prometheus engine rows allocate space in this priority order: `kind:port`,
+The served ID or shortened fallback is cached per port and metrics label while
+the engine remains cached. Initial identification seeds that cache from the
+already-read `/v1/models` response rather than fetching it twice. A changed
+metrics label triggers another `/v1/models` lookup; an unchanged nonempty label
+on a known metrics kind does not. Exporters without a `model_name` label
+(such as mistral.rs, Dynamo and Lemonade) refresh `/v1/models` on every probe
+of the port; failed refreshes retain the previous model. For labelled exporters,
+failed/malformed/empty refresh responses keep the label fallback; timed-out or
+budget-interrupted refreshes retry next probe. A served-model refresh failure
+does not put an otherwise detected engine into the port's timeout backoff.
+
+Generic engine rows allocate space in this priority order: `kind:port`,
 `run`/`wait`, KV, `[container]`, model, then generation `tok/s` graph and rate.
 Container names longer than 12 characters are shortened to at most 12 including
 `…`; the brackets are additional. Long models end in `…`; the model is omitted
@@ -440,17 +519,26 @@ Ollama's loaded-model rows and ComfyUI's layout are unchanged.
 
 ### Exact Prometheus metric names
 
-| Kind | Running / waiting gauges | KV fraction gauge (fallbacks in order) | Prompt / generation counters |
+Each comma-separated list gives fallback names in order. `—` means no supported
+metric and yields `"not supported"`, not zero.
+
+| Kind / scrape path | Running / waiting gauges | KV fraction gauge (fallbacks in order) | Prompt / generation counters |
 | --- | --- | --- | --- |
-| vLLM | `vllm:num_requests_running` / `vllm:num_requests_waiting` | `vllm:kv_cache_usage_perc`, `vllm:gpu_cache_usage_perc` | `vllm:prompt_tokens_total` / `vllm:generation_tokens_total` |
-| SGLang | `sglang:num_running_reqs` / `sglang:num_queue_reqs` | `sglang:token_usage` | `sglang:prompt_tokens_total` / `sglang:generation_tokens_total` |
-| llama.cpp | `llamacpp:requests_processing` / `llamacpp:requests_deferred` | `llamacpp:kv_cache_usage_ratio` | `llamacpp:prompt_tokens_total` / `llamacpp:tokens_predicted_total` |
-| TRT-LLM | `trtllm:num_requests_running`, `trtllm_num_requests_running`, `vllm:num_requests_running` / corresponding `num_requests_waiting` names in the same prefix order | `trtllm:kv_cache_usage_perc`, `trtllm_kv_cache_usage_perc`, `vllm:kv_cache_usage_perc`, `vllm:gpu_cache_usage_perc` | `trtllm:prompt_tokens_total`, `trtllm_prompt_tokens_total`, `vllm:prompt_tokens_total` / `trtllm:generation_tokens_total`, `trtllm_generation_tokens_total`, `vllm:generation_tokens_total` |
+| `vllm` · `/metrics` | `vllm:num_requests_running` / `vllm:num_requests_waiting` | `vllm:kv_cache_usage_perc`, `vllm:gpu_cache_usage_perc` | `vllm:prompt_tokens_total` / `vllm:generation_tokens_total` |
+| `sglang` · `/metrics` | `sglang:num_running_reqs` / `sglang:num_queue_reqs` | `sglang:token_usage` | `sglang:prompt_tokens_total` / `sglang:generation_tokens_total` |
+| `llamacpp` · `/metrics` | `llamacpp:requests_processing` / `llamacpp:requests_deferred` | `llamacpp:kv_cache_usage_ratio` | `llamacpp:prompt_tokens_total` / `llamacpp:tokens_predicted_total` |
+| `trtllm` · `/prometheus/metrics` | `trtllm:num_requests_running`, `trtllm_num_requests_running`, `vllm:num_requests_running` / `trtllm:num_requests_waiting`, `trtllm_num_requests_waiting`, `vllm:num_requests_waiting` | `trtllm_kv_cache_utilization`, `trtllm:kv_cache_usage_perc`, `trtllm_kv_cache_usage_perc`, `vllm:kv_cache_usage_perc`, `vllm:gpu_cache_usage_perc` | `trtllm:prompt_tokens_total`, `trtllm_prompt_tokens_total`, `vllm:prompt_tokens_total` / `trtllm:generation_tokens_total`, `trtllm_generation_tokens_total`, `vllm:generation_tokens_total` |
+| `nim` · `/v1/metrics` | `num_requests_running`, `vllm:num_requests_running`, `sglang:num_running_reqs` / `num_requests_waiting`, `vllm:num_requests_waiting`, `sglang:num_queue_reqs` | `gpu_cache_usage_perc`, `kv_cache_usage_perc`, `vllm:kv_cache_usage_perc`, `vllm:gpu_cache_usage_perc`, `sglang:token_usage` | `prompt_tokens_total`, `vllm:prompt_tokens_total`, `sglang:prompt_tokens_total` / `generation_tokens_total`, `vllm:generation_tokens_total`, `sglang:generation_tokens_total` |
+| `dynamo` · `/metrics` | `dynamo_frontend_active_requests`, `dynamo_frontend_inflight_requests` / `dynamo_frontend_queued_requests` | — | `dynamo_frontend_input_tokens_total` / `dynamo_frontend_output_tokens_total` |
+| `mistralrs` · `/metrics` | `mistralrs_sequences_running` / `mistralrs_sequences_waiting` | sum(`mistralrs_kv_cache_blocks_used`) / sum(`mistralrs_kv_cache_blocks_total`), only when total >0 | `mistralrs_prefill_tokens_processed_total` / `mistralrs_decode_tokens_processed_total` |
+| `lemonade` · `/metrics` | — / — | — | `lemonade_prompt_tokens_total` / `lemonade_output_tokens_total` |
 
 Despite its name, vLLM **`kv_cache_usage_perc` is a 0–1 fraction**: 0.81 becomes
 81%. This conversion is intentionally different from PSI, where 0.81 stays
-0.81%. Engine compatibility is limited to the metric names above; recognized
-TRT-LLM text with other names can produce an engine with unsupported fields.
+0.81%. Engine compatibility is limited to the metric names above; recognizing
+a kind does not guarantee that version exposes every field. Dynamo counts
+frontend requests (its queue includes routing/prefill), while mistral.rs counts
+sequences; neither is necessarily a count of currently GPU-executing requests.
 
 ## Processes
 
@@ -478,7 +566,7 @@ In this table `P` means `processes[]`.
 | `SESS PEAK` after `RSS` | `P.peak_rss_bytes` | Maximum sampled RSS for the same (PID,start_ticks) in this collector session | Plain number; zero fallbacks can occur as above. Shown when width permits, not JSON-only. Not kernel lifetime VmHWM. |
 | `SESS PEAK` after `GPU` | `P.peak_gpu_bytes` | Maximum known sampled GPU size for same identity; retains previous known peak through unknown sizes | `null` until known. Shown when width permits. In-memory only, not lifetime maximum. |
 | Container ID/name in `NAME` | `P.container.id`, `P.container.name` | `/proc/{pid}/cgroup` 64-hex ID after docker-, /docker/, cri-containerd-, or /libpod-; ID displayed as first 12 chars. Name = Docker socket `/containers/json` matching `Id`, first `Names` entry without leading slash | Whole container `null` if no ID; name `null` on missing/malformed/inaccessible Docker response; ID remains. |
-| Engine suffix | `P.engine` | Case-insensitive name / first three cmdline elements for NVML-associated processes, or container name for any process: vllm, ollama, llama-server/llama.cpp/llama_cpp, sglang, trtllm/tensorrt_llm/tensorrt-llm, comfyui | `null` without match. Name heuristic, not evidence the endpoint is serving. |
+| Engine suffix | `P.engine` | Case-insensitive comm name / basenames (text after the last `/`) of the first three NUL-separated cmdline elements for NVML-associated processes, or container name for any process. Tags: lmstudio (lmstudio/llmster/lm-studio), mistralrs (mistralrs/mistral.rs), lemonade, dynamo, vllm, ollama, llamacpp (llama-server/llama.cpp/llama_cpp), sglang, trtllm (trtllm/tensorrt_llm/tensorrt-llm), comfyui | `null` without match. Executable/module-name heuristic, not evidence the endpoint is serving; parent-directory names do not classify a process. |
 | `HINT` | `P.hints[]` | `loading copy?` when the double-copy rule matches | Empty if rule does not match/measurements unknown. Not proof the copy is unnecessary. |
 
 The TUI's NAME base uses the first space-delimited token of `P.cmd` (argv0)

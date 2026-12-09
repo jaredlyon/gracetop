@@ -169,7 +169,12 @@ impl ProcCollector {
             }
             let engine = if gpu_bytes.is_some() {
                 engine_tag(&name)
-                    .or_else(|| raw_cmd.split('\0').take(3).find_map(engine_tag))
+                    .or_else(|| {
+                        raw_cmd
+                            .split('\0')
+                            .take(3)
+                            .find_map(|arg| arg.rsplit('/').next().and_then(engine_tag))
+                    })
                     .map(str::to_owned)
             } else {
                 None
@@ -283,6 +288,10 @@ fn container_id(text: &str) -> Option<String> {
 fn engine_tag(text: &str) -> Option<&'static str> {
     let text = text.to_ascii_lowercase();
     [
+        (&["lmstudio", "llmster", "lm-studio"][..], "lmstudio"),
+        (&["mistralrs", "mistral.rs"][..], "mistralrs"),
+        (&["lemonade"][..], "lemonade"),
+        (&["dynamo"][..], "dynamo"),
         (&["vllm"][..], "vllm"),
         (&["ollama"][..], "ollama"),
         (&["llama-server", "llama.cpp", "llama_cpp"][..], "llamacpp"),
@@ -330,7 +339,13 @@ mod tests {
         fn statvfs(&self, _: &str) -> io::Result<FsStat> {
             Err(io::ErrorKind::NotFound.into())
         }
-        fn http_get(&self, _: u16, _: &str, _: Duration) -> io::Result<String> {
+        fn http_get(
+            &self,
+            _: std::net::IpAddr,
+            _: u16,
+            _: &str,
+            _: Duration,
+        ) -> io::Result<String> {
             Err(io::ErrorKind::NotFound.into())
         }
         fn docker_get(&self, _: &str) -> io::Result<String> {
@@ -375,6 +390,56 @@ mod tests {
         }
         assert_eq!(container_id("0::/docker/not-an-id"), None);
         assert!(parse_stat("bad stat").is_none());
+    }
+
+    #[test]
+    fn wrapper_engine_tags_take_precedence_over_backends() {
+        for (command, kind) in [
+            ("LMStudio llama-server", "lmstudio"),
+            ("llmster llama.cpp", "lmstudio"),
+            ("lm-studio llama_cpp", "lmstudio"),
+            ("mistralrs", "mistralrs"),
+            ("mistral.rs", "mistralrs"),
+            ("lemonade llama-server", "lemonade"),
+            ("dynamo vllm", "dynamo"),
+        ] {
+            assert_eq!(engine_tag(command), Some(kind), "{command}");
+        }
+    }
+
+    #[test]
+    fn process_engine_tags_ignore_argv_parent_directories() {
+        let cfg = Config::default();
+        let mut host = Fake::default();
+        host.files.insert(
+            "/proc/42/stat".into(),
+            stat(777, 50).replace("a (nested) name)", "python"),
+        );
+        host.files
+            .insert("/proc/42/status".into(), "Uid: 1000\n".into());
+        let mut gpu = GpuAlloc::default();
+        gpu.per_pid.insert(42, Some(8192));
+        for (argv, kind) in [
+            (
+                "/opt/dynamo/venv/bin/python\0-m\0vllm.entrypoints.openai.api_server\0",
+                "vllm",
+            ),
+            ("/srv/lemonade/llama-server\0--port=8080\0", "llamacpp"),
+            ("lemonade-server\0--port=13305\0", "lemonade"),
+            ("/usr/bin/dynamo-run\0--port=8000\0", "dynamo"),
+        ] {
+            host.files.insert("/proc/42/cmdline".into(), argv.into());
+            let (rows, _) = ProcCollector::new().sample(
+                &host,
+                &Ctx {
+                    now_unix_ms: 0,
+                    dt_secs: None,
+                    cfg: &cfg,
+                },
+                &gpu,
+            );
+            assert_eq!(rows[0].engine.as_deref(), Some(kind), "{argv:?}");
+        }
     }
 
     #[test]

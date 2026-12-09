@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::net::IpAddr;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
@@ -261,7 +262,13 @@ impl Host for FixtureHost {
             .copied()
             .ok_or_else(|| self.error(&format!("statvfs:{mount}")))
     }
-    fn http_get(&self, port: u16, path: &str, _timeout: Duration) -> io::Result<String> {
+    fn http_get(
+        &self,
+        _ip: IpAddr,
+        port: u16,
+        path: &str,
+        _timeout: Duration,
+    ) -> io::Result<String> {
         self.body(
             &self.dir.join("http").join(port.to_string()),
             path,

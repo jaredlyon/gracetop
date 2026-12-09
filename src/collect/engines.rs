@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -15,12 +16,13 @@ use crate::source::Host;
 pub struct EngineCollector {
     last_probe: Option<u64>,
     cached: BTreeMap<u16, Engine>,
+    trtllm_ports: BTreeSet<u16>,
     unprobed: BTreeMap<u16, u8>,
     next_port: Option<u16>,
     tokens: BTreeMap<u16, TokenCounters>,
     served: HashMap<u16, (String, String)>,
     backoff: BTreeMap<u16, u64>,
-    docker_ports: BTreeMap<u16, String>,
+    docker_ports: BTreeMap<u16, (String, IpAddr)>,
     docker_after: u64,
 }
 
@@ -49,6 +51,8 @@ struct Metrics {
 
 struct Probe<'a> {
     host: &'a dyn Host,
+    ip: IpAddr,
+    gpu_owned: bool,
     port: u16,
     deadline: Instant,
     timeout: Duration,
@@ -63,7 +67,7 @@ impl Probe<'_> {
         }
         let result = self
             .host
-            .http_get(self.port, path, remaining.min(self.timeout));
+            .http_get(self.ip, self.port, path, remaining.min(self.timeout));
         if result.as_ref().is_err_and(|error| {
             matches!(
                 error.kind(),
@@ -134,13 +138,19 @@ impl EngineCollector {
                 }
             }
         }
+        let mut listeners = BTreeSet::new();
         for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
             if let Ok(text) = host.read(path) {
-                for (inode, port) in listen_sockets(&text) {
-                    if let Some(process) = inodes.get(&inode) {
-                        let owner = owners.entry(port).or_insert(*process);
-                        if gpu_size(process) > gpu_size(owner) {
-                            *owner = process;
+                for (inode, ip, port) in listen_sockets(&text) {
+                    listeners.insert((ip, port));
+                    if loopback_reachable(ip)
+                        && let Some(process) = inodes.get(&inode)
+                    {
+                        let owner = owners
+                            .entry(port)
+                            .or_insert((*process, IpAddr::V4(Ipv4Addr::LOCALHOST)));
+                        if gpu_size(process) > gpu_size(owner.0) {
+                            owner.0 = process;
                         }
                     }
                 }
@@ -169,20 +179,37 @@ impl EngineCollector {
                             .into_iter()
                             .flatten()
                         {
-                            if port.get("Type").and_then(Value::as_str) == Some("tcp")
-                                && port.get("IP").and_then(Value::as_str).is_none_or(|ip| {
-                                    matches!(
-                                        ip,
-                                        "" | "0.0.0.0" | "::" | "127.0.0.1" | "::ffff:127.0.0.1"
-                                    )
-                                })
-                                && let Some(public) = port
-                                    .get("PublicPort")
-                                    .and_then(Value::as_u64)
-                                    .and_then(|n| u16::try_from(n).ok())
-                                    .filter(|n| *n > 0)
-                            {
-                                self.docker_ports.insert(public, id.to_owned());
+                            if port.get("Type").and_then(Value::as_str) != Some("tcp") {
+                                continue;
+                            }
+                            let Some(public) = port
+                                .get("PublicPort")
+                                .and_then(Value::as_u64)
+                                .and_then(|n| u16::try_from(n).ok())
+                                .filter(|n| *n > 0)
+                            else {
+                                continue;
+                            };
+                            let binding = port.get("IP").and_then(Value::as_str).unwrap_or("");
+                            let ip = if matches!(
+                                binding,
+                                "" | "0.0.0.0" | "::" | "127.0.0.1" | "::ffff:127.0.0.1"
+                            ) {
+                                Ipv4Addr::LOCALHOST.into()
+                            } else {
+                                // shortcut: needs Docker's userland proxy listener; with userland-proxy=false a specific-IP publish is not found.
+                                let Ok(ip) = binding.parse::<IpAddr>() else {
+                                    continue;
+                                };
+                                if !listeners.contains(&(ip, public)) {
+                                    continue;
+                                }
+                                ip
+                            };
+                            if self.docker_ports.get(&public).is_none_or(|(_, previous)| {
+                                *previous != IpAddr::V4(Ipv4Addr::LOCALHOST)
+                            }) {
+                                self.docker_ports.insert(public, (id.to_owned(), ip));
                             }
                         }
                     }
@@ -191,14 +218,17 @@ impl EngineCollector {
                 _ => self.docker_after = ctx.now_unix_ms.saturating_add(60_000),
             }
         }
-        for (&port, id) in &self.docker_ports {
+        self.docker_ports.retain(|port, (_, ip)| {
+            *ip == IpAddr::V4(Ipv4Addr::LOCALHOST) || listeners.contains(&(*ip, *port))
+        });
+        for (&port, (id, ip)) in &self.docker_ports {
             if let Some(process) = gpu_procs
                 .iter()
                 .copied()
                 .filter(|p| p.container.as_ref().is_some_and(|c| id.starts_with(&c.id)))
                 .max_by_key(|p| gpu_size(p))
             {
-                owners.entry(port).or_insert(process);
+                owners.entry(port).or_insert((process, *ip));
             }
         }
         let ports: BTreeSet<_> = DEFAULT_ENGINE_PORTS
@@ -235,6 +265,10 @@ impl EngineCollector {
             }
             let probe = Probe {
                 host,
+                ip: owners
+                    .get(&port)
+                    .map_or(Ipv4Addr::LOCALHOST.into(), |(_, ip)| *ip),
+                gpu_owned: owners.contains_key(&port),
                 port,
                 deadline: started + budget,
                 timeout: Duration::from_millis(ctx.cfg.engine_probe_timeout_ms.max(1)),
@@ -243,7 +277,7 @@ impl EngineCollector {
             self.next_port = Some(port.saturating_add(1));
             match self.probe(&probe, ctx.now_unix_ms) {
                 Ok(Some(mut engine)) => {
-                    let process = owners.get(&port).copied().or_else(|| {
+                    let process = owners.get(&port).map(|(process, _)| *process).or_else(|| {
                         procs
                             .iter()
                             .filter(|p| p.engine.as_deref() == Some(engine.kind.as_str()))
@@ -298,49 +332,212 @@ impl EngineCollector {
     }
 
     fn probe(&mut self, probe: &Probe<'_>, now: u64) -> io::Result<Option<Engine>> {
-        match probe.get("/metrics") {
-            Ok(text) => {
-                if let Some(kind) = metric_kind(&text) {
-                    let mut engine = self.prometheus_engine(kind, probe.port, &text, now);
-                    if let Some(label) = self.tokens.get(&probe.port).and_then(|p| p.model.as_ref())
-                        && self
-                            .served
-                            .get(&probe.port)
-                            .is_none_or(|(cached, _)| cached != label)
+        let result = self.probe_engine(probe, now);
+        match &result {
+            Ok(Some(engine)) if engine.kind == "trtllm" => {
+                self.trtllm_ports.insert(probe.port);
+            }
+            Ok(Some(_)) => {
+                self.trtllm_ports.remove(&probe.port);
+            }
+            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                self.trtllm_ports.remove(&probe.port);
+            }
+            _ => {}
+        }
+        result
+    }
+
+    fn probe_engine(&mut self, probe: &Probe<'_>, now: u64) -> io::Result<Option<Engine>> {
+        let known = self
+            .cached
+            .get(&probe.port)
+            .map(|engine| engine.kind.clone());
+        if let Some(kind) = &known
+            && (kind == "trtllm" || !self.trtllm_ports.contains(&probe.port))
+            && self
+                .tokens
+                .get(&probe.port)
+                .is_some_and(|previous| previous.kind == *kind)
+        {
+            let path = match kind.as_str() {
+                "trtllm" => "/prometheus/metrics",
+                "nim" => "/v1/metrics",
+                _ => "/metrics",
+            };
+            match probe.get(path).map(|text| parse_metrics(&text)) {
+                Ok(metrics) if metrics_match(kind, &metrics) => {
+                    let mut engine = self.prometheus_metrics(kind, probe.port, metrics, now);
+                    if self
+                        .tokens
+                        .get(&probe.port)
+                        .is_some_and(|tokens| tokens.model.is_none())
                     {
-                        let timed_out = probe.timed_out.get();
-                        let response = probe.get("/v1/models");
-                        probe.timed_out.set(timed_out);
-                        if response.as_ref().is_err_and(|error| {
-                            matches!(
-                                error.kind(),
-                                io::ErrorKind::Interrupted
-                                    | io::ErrorKind::TimedOut
-                                    | io::ErrorKind::WouldBlock
-                            )
-                        }) {
+                        engine.model = self
+                            .cached
+                            .get(&probe.port)
+                            .and_then(|cached| cached.model.clone());
+                    }
+                    self.refresh_model(probe, &mut engine);
+                    return Ok(Some(engine));
+                }
+                Err(error) if terminal_error(&error) => return Err(error),
+                _ => {}
+            }
+        }
+        let timed_out = probe.timed_out.get();
+        let response = probe.get("/v1/models");
+        probe.timed_out.set(timed_out);
+        let retry_model = response.as_ref().is_err_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            )
+        });
+        let models = match response {
+            Ok(text) => serde_json::from_str::<Value>(&text).ok(),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::Interrupted
+                ) =>
+            {
+                return Err(error);
+            }
+            Err(_) => None,
+        };
+        let card = models
+            .as_ref()
+            .and_then(|json| json.get("data")?.as_array()?.first());
+        let id = card
+            .and_then(|card| card.get("id")?.as_str())
+            .filter(|id| !id.is_empty())
+            .map(sanitize);
+        let owned_by = card.and_then(|card| card.get("owned_by")?.as_str());
+        if owned_by == Some("tensorrt_llm") {
+            self.trtllm_ports.insert(probe.port);
+        }
+        let stale_trtllm = owned_by.is_none() && self.trtllm_ports.contains(&probe.port);
+        if owned_by == Some("tensorrt_llm") || stale_trtllm {
+            let engine = match probe
+                .get("/prometheus/metrics")
+                .map(|text| parse_metrics(&text))
+            {
+                Ok(metrics) if metrics_match("trtllm", &metrics) => {
+                    if !retry_model {
+                        self.seed_model(probe.port, &metrics, id.as_deref());
+                    }
+                    Some(self.prometheus_metrics("trtllm", probe.port, metrics, now))
+                }
+                Err(error) if terminal_error(&error) => return Err(error),
+                _ if owned_by == Some("tensorrt_llm") => {
+                    self.tokens.remove(&probe.port);
+                    self.served.remove(&probe.port);
+                    Some(metrics_disabled(
+                        "trtllm",
+                        probe.port,
+                        "enable return_perf_metrics",
+                    ))
+                }
+                _ => None,
+            };
+            if let Some(mut engine) = engine {
+                engine.model = id.or_else(|| {
+                    self.cached
+                        .get(&probe.port)
+                        .and_then(|cached| cached.model.clone())
+                });
+                return Ok(Some(engine));
+            }
+        }
+        if !self.trtllm_ports.contains(&probe.port) {
+            for (path, expected) in [("/v1/metrics", Some("nim")), ("/metrics", None)] {
+                match probe.get(path).map(|text| parse_metrics(&text)) {
+                    Ok(metrics) => {
+                        let kind = match expected {
+                            Some(kind) => metrics_match(kind, &metrics).then_some(kind),
+                            None => metric_kind(&metrics),
+                        };
+                        if let Some(kind) = kind {
+                            if !retry_model {
+                                self.seed_model(probe.port, &metrics, id.as_deref());
+                            }
+                            let mut engine =
+                                self.prometheus_metrics(kind, probe.port, metrics, now);
+                            if id.is_some() {
+                                engine.model = id;
+                            }
                             return Ok(Some(engine));
                         }
-                        let served = response
-                            .ok()
-                            .and_then(|body| serde_json::from_str::<Value>(&body).ok())
-                            .and_then(|json| {
-                                json.get("data")?
-                                    .get(0)?
-                                    .get("id")?
-                                    .as_str()
-                                    .filter(|id| !id.is_empty())
-                                    .map(sanitize)
-                            })
-                            .unwrap_or_else(|| shorten_model(label));
-                        engine.model = Some(served.clone());
-                        self.served.insert(probe.port, (label.clone(), served));
                     }
-                    return Ok(Some(engine));
+                    Err(error) if terminal_error(&error) => return Err(error),
+                    Err(_) => {}
+                }
+            }
+        }
+        self.tokens.remove(&probe.port);
+        self.served.remove(&probe.port);
+        if let Some((kind, reason)) = match owned_by {
+            Some("llamacpp") => Some(("llamacpp", "start with --metrics")),
+            Some("sglang") => Some(("sglang", "start with --enable-metrics")),
+            _ => None,
+        } {
+            let mut engine = metrics_disabled(kind, probe.port, reason);
+            engine.model = id;
+            return Ok(Some(engine));
+        }
+        let mut lmstudio = false;
+        let mut loaded = Vec::new();
+        match probe.get("/api/v1/models") {
+            Ok(text) => {
+                if let Ok(json) = serde_json::from_str::<Value>(&text)
+                    && let Some(models) = json.get("models").and_then(Value::as_array)
+                {
+                    for model in models {
+                        if let Some(instances) =
+                            model.get("loaded_instances").and_then(Value::as_array)
+                        {
+                            lmstudio = true;
+                            loaded.extend(
+                                instances.iter().filter_map(|instance| {
+                                    instance.get("id")?.as_str().map(sanitize)
+                                }),
+                            );
+                        }
+                    }
                 }
             }
             Err(error) if terminal_error(&error) => return Err(error),
             Err(_) => {}
+        }
+        if !lmstudio {
+            match probe.get("/api/v0/models") {
+                Ok(text) => {
+                    if let Ok(json) = serde_json::from_str::<Value>(&text)
+                        && let Some(models) = json.get("data").and_then(Value::as_array)
+                    {
+                        for model in models {
+                            if let Some(state) = model.get("state").and_then(Value::as_str) {
+                                lmstudio = true;
+                                if state == "loaded"
+                                    && let Some(id) = model.get("id").and_then(Value::as_str)
+                                {
+                                    loaded.push(sanitize(id));
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(error) if terminal_error(&error) => return Err(error),
+                Err(_) => {}
+            }
+        }
+        if lmstudio {
+            let mut engine = empty_engine("lmstudio", probe.port);
+            if !loaded.is_empty() {
+                engine.model = Some(loaded.join(", "));
+            }
+            return Ok(Some(engine));
         }
         match probe.get("/api/ps") {
             Ok(text) => {
@@ -365,7 +562,11 @@ impl EngineCollector {
             Err(error) if terminal_error(&error) => return Err(error),
             Err(_) => {}
         }
-        let text = probe.get("/system_stats")?;
+        let text = match probe.get("/system_stats") {
+            Ok(text) => text,
+            Err(error) if terminal_error(&error) => return Err(error),
+            Err(_) => String::new(),
+        };
         if let Ok(json) = serde_json::from_str::<Value>(&text)
             && json
                 .as_object()
@@ -382,11 +583,79 @@ impl EngineCollector {
             }
             return Ok(Some(engine));
         }
+        if probe.gpu_owned && id.is_some() {
+            let mut engine = empty_engine("openai", probe.port);
+            engine.model = id;
+            return Ok(Some(engine));
+        }
         Ok(None)
     }
 
+    fn seed_model(&mut self, port: u16, metrics: &Metrics, id: Option<&str>) {
+        if let Some(label) = &metrics.model {
+            self.served.insert(
+                port,
+                (
+                    label.clone(),
+                    id.map_or_else(|| shorten_model(label), str::to_owned),
+                ),
+            );
+        }
+    }
+
+    fn refresh_model(&mut self, probe: &Probe<'_>, engine: &mut Engine) {
+        let label = self.tokens.get(&probe.port).and_then(|p| p.model.as_ref());
+        if label.is_some_and(|label| {
+            self.served
+                .get(&probe.port)
+                .is_some_and(|(cached, _)| cached == label)
+        }) {
+            return;
+        }
+        let timed_out = probe.timed_out.get();
+        let response = probe.get("/v1/models");
+        probe.timed_out.set(timed_out);
+        if response.as_ref().is_err_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            )
+        }) {
+            return;
+        }
+        let served = response
+            .ok()
+            .and_then(|body| serde_json::from_str::<Value>(&body).ok())
+            .and_then(|json| {
+                json.get("data")?
+                    .as_array()?
+                    .first()?
+                    .get("id")?
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(sanitize)
+            })
+            .or_else(|| label.map(|label| shorten_model(label)));
+        if let Some(served) = served {
+            engine.model = Some(served.clone());
+            if let Some(label) = label {
+                self.served.insert(probe.port, (label.clone(), served));
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn prometheus_engine(&mut self, kind: &str, port: u16, text: &str, now: u64) -> Engine {
-        let mut metrics = parse_metrics(text);
+        self.prometheus_metrics(kind, port, parse_metrics(text), now)
+    }
+
+    fn prometheus_metrics(
+        &mut self,
+        kind: &str,
+        port: u16,
+        mut metrics: Metrics,
+        now: u64,
+    ) -> Engine {
         let mut engine = empty_engine(kind, port);
         let model = metrics.model.take();
         engine.model = model.as_deref().map(|label| {
@@ -419,7 +688,60 @@ impl EngineCollector {
                     &["llamacpp:prompt_tokens_total"],
                     &["llamacpp:tokens_predicted_total"],
                 ),
-                _ => (
+                "dynamo" => (
+                    &[
+                        "dynamo_frontend_active_requests",
+                        "dynamo_frontend_inflight_requests",
+                    ],
+                    &["dynamo_frontend_queued_requests"],
+                    &[],
+                    &["dynamo_frontend_input_tokens_total"],
+                    &["dynamo_frontend_output_tokens_total"],
+                ),
+                "mistralrs" => (
+                    &["mistralrs_sequences_running"],
+                    &["mistralrs_sequences_waiting"],
+                    &[],
+                    &["mistralrs_prefill_tokens_processed_total"],
+                    &["mistralrs_decode_tokens_processed_total"],
+                ),
+                "lemonade" => (
+                    &[],
+                    &[],
+                    &[],
+                    &["lemonade_prompt_tokens_total"],
+                    &["lemonade_output_tokens_total"],
+                ),
+                "nim" => (
+                    &[
+                        "num_requests_running",
+                        "vllm:num_requests_running",
+                        "sglang:num_running_reqs",
+                    ],
+                    &[
+                        "num_requests_waiting",
+                        "vllm:num_requests_waiting",
+                        "sglang:num_queue_reqs",
+                    ],
+                    &[
+                        "gpu_cache_usage_perc",
+                        "kv_cache_usage_perc",
+                        "vllm:kv_cache_usage_perc",
+                        "vllm:gpu_cache_usage_perc",
+                        "sglang:token_usage",
+                    ],
+                    &[
+                        "prompt_tokens_total",
+                        "vllm:prompt_tokens_total",
+                        "sglang:prompt_tokens_total",
+                    ],
+                    &[
+                        "generation_tokens_total",
+                        "vllm:generation_tokens_total",
+                        "sglang:generation_tokens_total",
+                    ],
+                ),
+                "trtllm" => (
                     &[
                         "trtllm:num_requests_running",
                         "trtllm_num_requests_running",
@@ -431,6 +753,7 @@ impl EngineCollector {
                         "vllm:num_requests_waiting",
                     ],
                     &[
+                        "trtllm_kv_cache_utilization",
                         "trtllm:kv_cache_usage_perc",
                         "trtllm_kv_cache_usage_perc",
                         "vllm:kv_cache_usage_perc",
@@ -447,10 +770,19 @@ impl EngineCollector {
                         "vllm:generation_tokens_total",
                     ],
                 ),
+                _ => (&[], &[], &[], &[], &[]),
             };
         engine.running = sum(&metrics, running).map(|v| v as u32);
         engine.waiting = sum(&metrics, waiting).map(|v| v as u32);
         engine.kv_cache_pct = gauge(&metrics, kv).map(|v| v * 100.0);
+        if kind == "mistralrs"
+            && let Some(total) = sum(&metrics, &["mistralrs_kv_cache_blocks_total"])
+                .get()
+                .filter(|total| *total > 0.0)
+        {
+            engine.kv_cache_pct =
+                sum(&metrics, &["mistralrs_kv_cache_blocks_used"]).map(|used| used / total * 100.0);
+        }
         let prompt = counter(&mut metrics, prompt);
         let generated = counter(&mut metrics, generated);
         let previous = self
@@ -527,6 +859,22 @@ fn empty_engine(kind: &str, port: u16) -> Engine {
     }
 }
 
+fn metrics_disabled(kind: &str, port: u16, reason: &str) -> Engine {
+    let mut engine = empty_engine(kind, port);
+    engine.running = Val::na(reason);
+    engine.waiting = Val::na(reason);
+    engine.kv_cache_pct = Val::na(reason);
+    engine.prompt_tokens_per_s = Val::na(reason);
+    engine.gen_tokens_per_s = Val::na(reason);
+    engine
+}
+
+fn loopback_reachable(ip: IpAddr) -> bool {
+    ip.is_unspecified()
+        || ip == IpAddr::V4(Ipv4Addr::LOCALHOST)
+        || ip == IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped())
+}
+
 fn queue_size(json: &Value, key: &str) -> Val<u32> {
     json.get(key)
         .and_then(Value::as_array)
@@ -535,7 +883,7 @@ fn queue_size(json: &Value, key: &str) -> Val<u32> {
         .unwrap_or_else(|| Val::na("not supported"))
 }
 
-fn listen_sockets(text: &str) -> Vec<(u64, u16)> {
+fn listen_sockets(text: &str) -> Vec<(u64, IpAddr, u16)> {
     text.lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
@@ -544,30 +892,60 @@ fn listen_sockets(text: &str) -> Vec<(u64, u16)> {
                 return None;
             }
             let (address, port) = local.rsplit_once(':')?;
-            if !matches!(
-                address,
-                "00000000"
-                    | "0100007F"
-                    | "00000000000000000000000000000000"
-                    | "0000000000000000FFFF00000100007F"
-            ) {
-                return None;
-            }
+            let ip = crate::source::proc_net_ip(address)?;
             let port = u16::from_str_radix(port, 16).ok()?;
-            Some((fields.nth(5)?.parse().ok()?, port))
+            Some((fields.nth(5)?.parse().ok()?, ip, port))
         })
         .collect()
 }
 
-fn metric_kind(text: &str) -> Option<&'static str> {
+fn metric_kind(metrics: &Metrics) -> Option<&'static str> {
     [
-        ("vllm:", "vllm"),
+        ("dynamo_frontend_", "dynamo"),
+        ("lemonade_", "lemonade"),
+        ("mistralrs_", "mistralrs"),
+        ("trtllm_", "trtllm"),
+        ("trtllm:", "trtllm"),
         ("sglang:", "sglang"),
         ("llamacpp:", "llamacpp"),
-        ("trtllm", "trtllm"),
+        ("vllm:", "vllm"),
     ]
     .into_iter()
-    .find_map(|(prefix, kind)| text.contains(prefix).then_some(kind))
+    .find_map(|(prefix, kind)| {
+        metrics
+            .values
+            .keys()
+            .any(|name| name.starts_with(prefix))
+            .then_some(kind)
+    })
+}
+
+fn metrics_match(kind: &str, metrics: &Metrics) -> bool {
+    if kind == "nim" {
+        [
+            "num_requests_running",
+            "vllm:num_requests_running",
+            "sglang:num_running_reqs",
+            "num_requests_waiting",
+            "vllm:num_requests_waiting",
+            "sglang:num_queue_reqs",
+            "gpu_cache_usage_perc",
+            "kv_cache_usage_perc",
+            "vllm:kv_cache_usage_perc",
+            "vllm:gpu_cache_usage_perc",
+            "sglang:token_usage",
+            "prompt_tokens_total",
+            "vllm:prompt_tokens_total",
+            "sglang:prompt_tokens_total",
+            "generation_tokens_total",
+            "vllm:generation_tokens_total",
+            "sglang:generation_tokens_total",
+        ]
+        .iter()
+        .any(|name| metrics.values.contains_key(*name))
+    } else {
+        metric_kind(metrics) == Some(kind)
+    }
 }
 
 fn parse_metrics(text: &str) -> Metrics {
@@ -733,6 +1111,7 @@ mod tests {
     struct Fake {
         bodies: BTreeMap<(u16, String), String>,
         calls: RefCell<Vec<(u16, String)>>,
+        addrs: RefCell<Vec<(IpAddr, u16)>>,
         timeout: Option<u16>,
         errors: BTreeMap<(u16, String), io::ErrorKind>,
         files: BTreeMap<String, String>,
@@ -763,7 +1142,14 @@ mod tests {
         fn statvfs(&self, _: &str) -> io::Result<FsStat> {
             Err(io::ErrorKind::NotFound.into())
         }
-        fn http_get(&self, port: u16, path: &str, timeout: Duration) -> io::Result<String> {
+        fn http_get(
+            &self,
+            ip: IpAddr,
+            port: u16,
+            path: &str,
+            timeout: Duration,
+        ) -> io::Result<String> {
+            self.addrs.borrow_mut().push((ip, port));
             self.calls.borrow_mut().push((port, path.into()));
             if self.timeout == Some(port) {
                 return Err(io::ErrorKind::TimedOut.into());
@@ -874,7 +1260,7 @@ mod tests {
                 host.calls
                     .borrow()
                     .iter()
-                    .filter(|(_, path)| path == "/v1/models")
+                    .filter(|(port, path)| *port == 8000 && path == "/v1/models")
                     .count(),
                 1
             );
@@ -895,7 +1281,7 @@ mod tests {
                 host.calls
                     .borrow()
                     .iter()
-                    .filter(|(_, path)| path == "/v1/models")
+                    .filter(|(port, path)| *port == 8000 && path == "/v1/models")
                     .count(),
                 2
             );
@@ -928,9 +1314,9 @@ mod tests {
                 host.calls
                     .borrow()
                     .iter()
-                    .filter(|(_, path)| path == "/v1/models")
+                    .filter(|(port, path)| *port == 8000 && path == "/v1/models")
                     .count(),
-                2
+                4
             );
         }
     }
@@ -944,9 +1330,26 @@ mod tests {
             io::ErrorKind::Interrupted,
         ] {
             let mut host = Fake::default();
+            let mut collector = EngineCollector::new();
+            if kind == io::ErrorKind::Interrupted {
+                host.bodies.insert(
+                    (8000, "/metrics".into()),
+                    VLLM.replace("example-model", "initial-model"),
+                );
+                let rows = collector.sample(
+                    &host,
+                    &Ctx {
+                        now_unix_ms: 0,
+                        dt_secs: None,
+                        cfg: &cfg,
+                    },
+                    &[],
+                );
+                assert_eq!(rows[0].kind, "vllm");
+                host.calls.borrow_mut().clear();
+            }
             host.bodies.insert((8000, "/metrics".into()), VLLM.into());
             host.errors.insert((8000, "/v1/models".into()), kind);
-            let mut collector = EngineCollector::new();
             for tick in 0..6 {
                 if tick == 4 {
                     host.errors.clear();
@@ -958,7 +1361,7 @@ mod tests {
                 let rows = collector.sample(
                     &host,
                     &Ctx {
-                        now_unix_ms: tick * 5000,
+                        now_unix_ms: (tick + 1) * 5000,
                         dt_secs: None,
                         cfg: &cfg,
                     },
@@ -966,6 +1369,10 @@ mod tests {
                 );
                 assert_eq!(rows.len(), 1, "{kind:?}, tick {tick}");
                 assert_eq!(rows[0].kind, "vllm");
+                assert!(
+                    !collector.backoff.contains_key(&8000),
+                    "{kind:?}, tick {tick}"
+                );
                 assert_eq!(
                     rows[0].model.as_deref(),
                     Some(if tick < 4 {
@@ -979,7 +1386,7 @@ mod tests {
                     host.calls
                         .borrow()
                         .iter()
-                        .filter(|(_, path)| path == "/v1/models")
+                        .filter(|(port, path)| *port == 8000 && path == "/v1/models")
                         .count(),
                     (tick as usize + 1).min(5),
                     "{kind:?}, tick {tick}"
@@ -1031,9 +1438,9 @@ mod tests {
                 host.calls
                     .borrow()
                     .iter()
-                    .filter(|(_, path)| path == "/v1/models")
+                    .filter(|(port, path)| *port == 8000 && path == "/v1/models")
                     .count(),
-                2,
+                3,
                 "{kind}"
             );
         }
@@ -1060,7 +1467,557 @@ mod tests {
     #[test]
     fn listen_parses_ipv4_ipv6_and_ignores_established() {
         let text = "  sl  local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n 0: 0100007F:1F40 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 555 1\n 1: 00000000000000000000000000000000:72F0 00000000000000000000000000000000:0000 0A 0:0 00:0 0 1000 0 666\n 2: 0100007F:1F90 00000000:0000 01 0:0 00:0 0 1000 0 777\n malformed";
-        assert_eq!(listen_sockets(text), [(555, 8000), (666, 29424)]);
+        assert_eq!(
+            listen_sockets(text),
+            [
+                (555, Ipv4Addr::LOCALHOST.into(), 8000),
+                (666, "::".parse().unwrap(), 29424)
+            ]
+        );
+    }
+
+    fn probe_port(collector: &mut EngineCollector, host: &Fake, gpu_owned: bool) -> Option<Engine> {
+        collector
+            .probe(
+                &Probe {
+                    host,
+                    ip: Ipv4Addr::LOCALHOST.into(),
+                    gpu_owned,
+                    port: 9000,
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    timeout: Duration::from_millis(200),
+                    timed_out: Cell::new(false),
+                },
+                1000,
+            )
+            .expect("successful probe")
+    }
+
+    #[test]
+    fn docker_specific_ip_requires_current_listener_and_prefers_loopback() {
+        let cfg = Config::default();
+        let ip: IpAddr = "192.0.2.2".parse().unwrap();
+        for (bindings, expected) in [
+            (r#"{"Type":"tcp","IP":"192.0.2.2","PublicPort":9000}"#, ip),
+            (
+                r#"{"Type":"tcp","IP":"192.0.2.2","PublicPort":9000},{"Type":"tcp","IP":"127.0.0.1","PublicPort":9000}"#,
+                Ipv4Addr::LOCALHOST.into(),
+            ),
+            (
+                r#"{"Type":"tcp","IP":"0.0.0.0","PublicPort":9000},{"Type":"tcp","IP":"192.0.2.2","PublicPort":9000}"#,
+                Ipv4Addr::LOCALHOST.into(),
+            ),
+        ] {
+            let mut host = Fake::default();
+            host.files.insert(
+                "/proc/net/tcp".into(),
+                "0: 020200C0:2328 00000000:0000 0A 0:0 00:0 0 1000 0 555".into(),
+            );
+            host.docker = Some(format!(
+                r#"[{{"Id":"abcdef123456","Ports":[{bindings},{{"Type":"tcp","IP":"192.0.2.3","PublicPort":9001}}]}}]"#
+            ));
+            host.bodies.insert((9000, "/metrics".into()), VLLM.into());
+            let mut collector = EngineCollector::new();
+            let owner = process(42, Some(100), Some("abcdef123456"));
+            let rows = collector.sample(
+                &host,
+                &Ctx {
+                    now_unix_ms: 0,
+                    dt_secs: None,
+                    cfg: &cfg,
+                },
+                std::slice::from_ref(&owner),
+            );
+            assert_eq!(rows[0].pid, Some(42));
+            assert_eq!(rows[0].port, 9000);
+            assert!(host.addrs.borrow().contains(&(expected, 9000)));
+            assert!(!host.addrs.borrow().iter().any(|(_, port)| *port == 9001));
+            if expected == ip {
+                host.files.clear();
+                host.addrs.borrow_mut().clear();
+                let cfg = Config {
+                    engine_period_ms: 1,
+                    ..Config::default()
+                };
+                let rows = collector.sample(
+                    &host,
+                    &Ctx {
+                        now_unix_ms: 1000,
+                        dt_secs: None,
+                        cfg: &cfg,
+                    },
+                    &[owner],
+                );
+                assert!(rows.is_empty());
+                assert!(!host.addrs.borrow().iter().any(|(_, port)| *port == 9000));
+            }
+        }
+    }
+
+    #[test]
+    fn trtllm_uses_only_passive_prometheus_endpoint() {
+        for metrics in [
+            None,
+            Some("trtllm_num_requests_running 2\ntrtllm_kv_cache_utilization 0.5\n"),
+        ] {
+            let mut host = Fake::default();
+            host.bodies.insert(
+                (9000, "/v1/models".into()),
+                r#"{"data":[{"id":"trt/model","owned_by":"tensorrt_llm"}]}"#.into(),
+            );
+            if let Some(text) = metrics {
+                host.bodies
+                    .insert((9000, "/prometheus/metrics".into()), text.into());
+            }
+            let mut collector = EngineCollector::new();
+            let row = probe_port(&mut collector, &host, false).unwrap();
+            assert_eq!(row.kind, "trtllm");
+            assert_eq!(row.model.as_deref(), Some("trt/model"));
+            if metrics.is_some() {
+                assert_eq!(row.running, Val::Ok(2));
+                assert_eq!(row.kv_cache_pct, Val::Ok(50.0));
+            } else {
+                assert_eq!(row.running, Val::na("enable return_perf_metrics"));
+                assert_eq!(row.gen_tokens_per_s, Val::na("enable return_perf_metrics"));
+            }
+            collector.cached.insert(9000, row);
+            probe_port(&mut collector, &host, false);
+            host.bodies.remove(&(9000, "/prometheus/metrics".into()));
+            host.bodies.remove(&(9000, "/v1/models".into()));
+            assert!(probe_port(&mut collector, &host, false).is_none());
+            assert!(
+                !host
+                    .calls
+                    .borrow()
+                    .iter()
+                    .any(|(_, path)| path == "/metrics")
+            );
+        }
+    }
+
+    #[test]
+    fn trtllm_metrics_protection_survives_row_eviction_until_connection_refusal() {
+        let cfg = Config::default();
+        let mut host = Fake::default();
+        host.bodies.insert(
+            (8000, "/v1/models".into()),
+            r#"{"data":[{"id":"trt/model","owned_by":"tensorrt_llm"}]}"#.into(),
+        );
+        let mut collector = EngineCollector::new();
+        let rows = collector.sample(
+            &host,
+            &Ctx {
+                now_unix_ms: 0,
+                dt_secs: None,
+                cfg: &cfg,
+            },
+            &[],
+        );
+        assert_eq!(rows[0].kind, "trtllm");
+        host.bodies.clear();
+        host.errors
+            .insert((8000, "/v1/models".into()), io::ErrorKind::TimedOut);
+        for tick in 1..=3 {
+            let rows = collector.sample(
+                &host,
+                &Ctx {
+                    now_unix_ms: tick * 5000,
+                    dt_secs: None,
+                    cfg: &cfg,
+                },
+                &[],
+            );
+            assert!(rows.is_empty());
+            assert!(collector.trtllm_ports.contains(&8000));
+            assert!(!collector.backoff.contains_key(&8000));
+        }
+        assert!(!host.calls.borrow().iter().any(|(port, path)| {
+            *port == 8000 && (path == "/metrics" || path == "/v1/metrics")
+        }));
+        host.errors.insert(
+            (8000, "/v1/models".into()),
+            io::ErrorKind::ConnectionRefused,
+        );
+        let rows = collector.sample(
+            &host,
+            &Ctx {
+                now_unix_ms: 20_000,
+                dt_secs: None,
+                cfg: &cfg,
+            },
+            &[],
+        );
+        assert!(rows.is_empty());
+        assert!(!collector.trtllm_ports.contains(&8000));
+        host.errors.clear();
+        host.bodies.insert(
+            (8000, "/v1/models".into()),
+            r#"{"data":[{"id":"replacement/model","owned_by":"vllm"}]}"#.into(),
+        );
+        host.bodies.insert((8000, "/metrics".into()), VLLM.into());
+        let rows = collector.sample(
+            &host,
+            &Ctx {
+                now_unix_ms: 25_000,
+                dt_secs: None,
+                cfg: &cfg,
+            },
+            &[],
+        );
+        assert_eq!(rows[0].kind, "vllm");
+        assert_eq!(rows[0].model.as_deref(), Some("replacement/model"));
+        assert!(!collector.trtllm_ports.contains(&8000));
+        assert!(
+            host.calls
+                .borrow()
+                .iter()
+                .any(|(port, path)| *port == 8000 && path == "/metrics")
+        );
+    }
+
+    #[test]
+    fn stale_trtllm_identity_discovers_comfyui_without_unsafe_metrics() {
+        let mut host = Fake::default();
+        let mut collector = EngineCollector::new();
+        host.bodies.insert(
+            (9000, "/v1/models".into()),
+            r#"{"data":[{"id":"old/model","owned_by":"tensorrt_llm"}]}"#.into(),
+        );
+        host.bodies.insert(
+            (9000, "/prometheus/metrics".into()),
+            "trtllm_num_requests_running 2\n".into(),
+        );
+        let row = probe_port(&mut collector, &host, false).unwrap();
+        collector.cached.insert(9000, row);
+        host.bodies.clear();
+        host.calls.borrow_mut().clear();
+        host.bodies
+            .insert((9000, "/system_stats".into()), r#"{"system":{}}"#.into());
+        let row = probe_port(&mut collector, &host, false).unwrap();
+        assert_eq!(row.kind, "comfyui");
+        let calls = host.calls.borrow();
+        assert!(calls.iter().any(|(_, path)| path == "/v1/models"));
+        assert!(calls.iter().any(|(_, path)| path == "/prometheus/metrics"));
+        assert!(
+            !calls
+                .iter()
+                .any(|(_, path)| path == "/metrics" || path == "/v1/metrics")
+        );
+    }
+
+    #[test]
+    fn disabled_metrics_keep_kind_model_and_enablement_reason() {
+        for (kind, reason) in [
+            ("llamacpp", "start with --metrics"),
+            ("sglang", "start with --enable-metrics"),
+        ] {
+            let mut host = Fake::default();
+            host.bodies.insert(
+                (9000, "/v1/models".into()),
+                format!(r#"{{"data":[{{"id":"served/model","owned_by":"{kind}"}}]}}"#),
+            );
+            let row = probe_port(&mut EngineCollector::new(), &host, false).unwrap();
+            assert_eq!(row.kind, kind);
+            assert_eq!(row.model.as_deref(), Some("served/model"));
+            assert_eq!(row.running, Val::na(reason));
+            assert_eq!(row.waiting, Val::na(reason));
+            assert_eq!(row.kv_cache_pct, Val::na(reason));
+            assert_eq!(row.prompt_tokens_per_s, Val::na(reason));
+            assert_eq!(row.gen_tokens_per_s, Val::na(reason));
+        }
+    }
+
+    #[test]
+    fn lmstudio_lists_loaded_instances_and_legacy_loaded_models_only() {
+        for (path, body, expected) in [
+            (
+                "/api/v1/models",
+                r#"{"models":[{"loaded_instances":[{"id":"first"},{"id":"second\nmodel"}]},{"loaded_instances":[]}]}"#,
+                Some("first, second?model"),
+            ),
+            (
+                "/api/v1/models",
+                r#"{"models":[{"loaded_instances":[]}]}"#,
+                None,
+            ),
+            (
+                "/api/v0/models",
+                r#"{"data":[{"id":"unloaded","state":"not-loaded"},{"id":"loaded","state":"loaded"}]}"#,
+                Some("loaded"),
+            ),
+        ] {
+            let mut host = Fake::default();
+            host.bodies.insert((9000, path.into()), body.into());
+            let row = probe_port(&mut EngineCollector::new(), &host, false).unwrap();
+            assert_eq!(row.kind, "lmstudio");
+            assert_eq!(row.model.as_deref(), expected);
+            assert_eq!(row.running, Val::na("not supported"));
+            assert_eq!(row.gen_tokens_per_s, Val::na("not supported"));
+            if path == "/api/v1/models" {
+                assert!(
+                    !host
+                        .calls
+                        .borrow()
+                        .iter()
+                        .any(|(_, path)| path == "/api/v0/models")
+                );
+            }
+        }
+        let mut host = Fake::default();
+        host.bodies.insert(
+            (9000, "/v1/models".into()),
+            r#"{"data":[{"id":"not-lmstudio","owned_by":"organization_owner"}]}"#.into(),
+        );
+        assert!(probe_port(&mut EngineCollector::new(), &host, false).is_none());
+    }
+
+    #[test]
+    fn lmstudio_legacy_fallback_accepts_unrecognized_v1_body_and_non_http_error() {
+        for unrelated_body in [true, false] {
+            let mut host = Fake::default();
+            if unrelated_body {
+                host.bodies.insert(
+                    (9000, "/api/v1/models".into()),
+                    r#"{"models":[{"id":"unrelated"}]}"#.into(),
+                );
+            } else {
+                host.errors
+                    .insert((9000, "/api/v1/models".into()), io::ErrorKind::Other);
+            }
+            host.bodies.insert(
+                (9000, "/api/v0/models".into()),
+                r#"{"data":[{"id":"idle","state":"not-loaded"},{"id":"legacy-loaded","state":"loaded"}]}"#.into(),
+            );
+            let row = probe_port(&mut EngineCollector::new(), &host, false).unwrap();
+            assert_eq!(row.kind, "lmstudio");
+            assert_eq!(row.model.as_deref(), Some("legacy-loaded"));
+        }
+    }
+
+    #[test]
+    fn nim_metrics_endpoint_accepts_native_and_backend_names() {
+        for text in [
+            "num_requests_running 3\nnum_requests_waiting 2\ngpu_cache_usage_perc 0.25\nprompt_tokens_total 10\ngeneration_tokens_total 20\n",
+            "vllm:num_requests_running 3\nvllm:num_requests_waiting 2\nvllm:kv_cache_usage_perc 0.25\nvllm:prompt_tokens_total 10\nvllm:generation_tokens_total 20\n",
+        ] {
+            let mut host = Fake::default();
+            host.bodies
+                .insert((9000, "/v1/metrics".into()), text.into());
+            let mut collector = EngineCollector::new();
+            let row = probe_port(&mut collector, &host, false).unwrap();
+            assert_eq!(row.kind, "nim");
+            assert_eq!(row.running, Val::Ok(3));
+            assert_eq!(row.waiting, Val::Ok(2));
+            assert_eq!(row.kv_cache_pct, Val::Ok(25.0));
+            assert_eq!(row.prompt_tokens_per_s, Val::na("warming up"));
+            assert_eq!(row.gen_tokens_per_s, Val::na("warming up"));
+            collector.cached.insert(9000, row);
+            host.calls.borrow_mut().clear();
+            assert_eq!(
+                probe_port(&mut collector, &host, false).unwrap().kind,
+                "nim"
+            );
+            assert_eq!(
+                &*host.calls.borrow(),
+                &[(9000, "/v1/metrics".into()), (9000, "/v1/models".into())]
+            );
+        }
+    }
+
+    #[test]
+    fn additional_prometheus_kinds_and_derived_kv() {
+        for (kind, text, running, kv) in [
+            (
+                "dynamo",
+                "dynamo_frontend_active_requests 4\ndynamo_frontend_inflight_requests 9\ndynamo_frontend_queued_requests 2\ndynamo_frontend_input_tokens_total 10\ndynamo_frontend_output_tokens_total 20\nvllm:num_requests_running 99\n",
+                Val::Ok(4),
+                Val::na("not supported"),
+            ),
+            (
+                "mistralrs",
+                "mistralrs_sequences_running 4\nmistralrs_sequences_waiting 2\nmistralrs_kv_cache_blocks_used{device=\"0\"} 2\nmistralrs_kv_cache_blocks_used{device=\"1\"} 4\nmistralrs_kv_cache_blocks_total{device=\"0\"} 4\nmistralrs_kv_cache_blocks_total{device=\"1\"} 8\nmistralrs_prefill_tokens_processed_total 10\nmistralrs_decode_tokens_processed_total 20\n",
+                Val::Ok(4),
+                Val::Ok(50.0),
+            ),
+            (
+                "lemonade",
+                "lemonade_prompt_tokens_total 10\nlemonade_output_tokens_total 20\n",
+                Val::na("not supported"),
+                Val::na("not supported"),
+            ),
+        ] {
+            let mut host = Fake::default();
+            host.bodies.insert((9000, "/metrics".into()), text.into());
+            host.bodies.insert(
+                (9000, "/v1/models".into()),
+                r#"{"data":[{"id":"served/model"}]}"#.into(),
+            );
+            let mut collector = EngineCollector::new();
+            let row = probe_port(&mut collector, &host, false).unwrap();
+            assert_eq!(row.kind, kind);
+            assert_eq!(row.model.as_deref(), Some("served/model"));
+            assert_eq!(row.running, running);
+            assert_eq!(row.kv_cache_pct, kv);
+            assert_eq!(row.prompt_tokens_per_s, Val::na("warming up"));
+            assert_eq!(row.gen_tokens_per_s, Val::na("warming up"));
+            let second = collector.prometheus_engine(
+                kind,
+                9000,
+                &text
+                    .replace("total 20", "total 30")
+                    .replace("total 10", "total 15"),
+                2000,
+            );
+            assert_eq!(second.prompt_tokens_per_s, Val::Ok(5.0));
+            assert_eq!(second.gen_tokens_per_s, Val::Ok(10.0));
+        }
+        let row = EngineCollector::new().prometheus_engine(
+            "mistralrs",
+            9000,
+            "mistralrs_kv_cache_blocks_used 2\nmistralrs_kv_cache_blocks_total 0\n",
+            0,
+        );
+        assert_eq!(row.kv_cache_pct, Val::na("not supported"));
+        for (text, expected) in [
+            (
+                "# HELP dynamo_frontend_active_requests not a sample\nunrelated{model_name=\"vllm:fake\"} 1\n",
+                None,
+            ),
+            (
+                "vllm:num_requests_running 1\nllamacpp:requests_processing 2\nsglang:num_running_reqs 3\n",
+                Some("sglang"),
+            ),
+            (
+                "mistralrs_sequences_running 1\nlemonade_prompt_tokens_total 2\n",
+                Some("lemonade"),
+            ),
+            (
+                "vllm:num_requests_running 1\ntrtllm_num_requests_running 2\n",
+                Some("trtllm"),
+            ),
+        ] {
+            assert_eq!(metric_kind(&parse_metrics(text)), expected);
+        }
+    }
+
+    #[test]
+    fn label_less_prometheus_models_refresh_and_keep_previous_on_failure() {
+        for (kind, metrics) in [
+            ("mistralrs", "mistralrs_sequences_running 1\n"),
+            ("dynamo", "dynamo_frontend_active_requests 1\n"),
+            ("lemonade", "lemonade_prompt_tokens_total 1\n"),
+        ] {
+            let mut host = Fake::default();
+            host.bodies
+                .insert((8000, "/metrics".into()), metrics.into());
+            let mut collector = EngineCollector::new();
+            let cfg = Config::default();
+            for (tick, model) in [
+                "first-model",
+                "second-model",
+                "second-model",
+                "second-model",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                host.bodies.insert(
+                    (8000, "/v1/models".into()),
+                    format!(r#"{{"data":[{{"id":"{model}"}}]}}"#),
+                );
+                if tick >= 2 {
+                    host.errors.insert(
+                        (8000, "/v1/models".into()),
+                        if tick == 2 {
+                            io::ErrorKind::TimedOut
+                        } else {
+                            io::ErrorKind::Other
+                        },
+                    );
+                }
+                let rows = collector.sample(
+                    &host,
+                    &Ctx {
+                        now_unix_ms: tick as u64 * 5000,
+                        dt_secs: None,
+                        cfg: &cfg,
+                    },
+                    &[],
+                );
+                assert_eq!(rows[0].kind, kind);
+                assert_eq!(rows[0].model.as_deref(), Some(model));
+                assert!(!collector.backoff.contains_key(&8000));
+                assert_eq!(
+                    host.calls
+                        .borrow()
+                        .iter()
+                        .filter(|(port, path)| *port == 8000 && path == "/v1/models")
+                        .count(),
+                    tick + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn generic_openai_requires_gpu_socket_owner_not_merely_configured_port() {
+        let cfg = Config {
+            engine_ports: vec![9000],
+            ..Config::default()
+        };
+        let mut host = Fake::default();
+        host.bodies.insert(
+            (9000, "/v1/models".into()),
+            r#"{"data":[{"id":"served\nmodel","owned_by":"unknown"}]}"#.into(),
+        );
+        let ctx = Ctx {
+            now_unix_ms: 0,
+            dt_secs: None,
+            cfg: &cfg,
+        };
+        assert!(EngineCollector::new().sample(&host, &ctx, &[]).is_empty());
+        host.links
+            .insert("/proc/42/fd/7".into(), "socket:[555]".into());
+        host.files.insert(
+            "/proc/net/tcp".into(),
+            "0: 0100007F:2328 00000000:0000 0A 0:0 00:0 0 1000 0 555".into(),
+        );
+        let rows = EngineCollector::new().sample(&host, &ctx, &[process(42, Some(100), None)]);
+        assert_eq!(rows[0].kind, "openai");
+        assert_eq!(rows[0].model.as_deref(), Some("served?model"));
+        assert_eq!(rows[0].pid, Some(42));
+        assert_eq!(rows[0].running, Val::na("not supported"));
+    }
+
+    #[test]
+    fn refused_model_listing_uses_label_and_known_kind_avoids_relisting() {
+        for response in [None, Some(r#"{"data":[{"id":"served/model"}]}"#)] {
+            let mut host = Fake::default();
+            host.bodies.insert(
+                (9000, "/metrics".into()),
+                VLLM.replace("example-model", "/models/label-model"),
+            );
+            if let Some(response) = response {
+                host.bodies
+                    .insert((9000, "/v1/models".into()), response.into());
+            } else {
+                host.errors
+                    .insert((9000, "/v1/models".into()), io::ErrorKind::PermissionDenied);
+            }
+            let mut collector = EngineCollector::new();
+            let row = probe_port(&mut collector, &host, false).unwrap();
+            let expected = if response.is_some() {
+                "served/model"
+            } else {
+                "label-model"
+            };
+            assert_eq!(row.model.as_deref(), Some(expected));
+            collector.cached.insert(9000, row);
+            host.calls.borrow_mut().clear();
+            let row = probe_port(&mut collector, &host, false).unwrap();
+            assert_eq!(row.model.as_deref(), Some(expected));
+            assert_eq!(&*host.calls.borrow(), &[(9000, "/metrics".into())]);
+        }
     }
 
     #[test]
@@ -1114,7 +2071,14 @@ mod tests {
                 .filter(|(p, _)| *p == 11434)
                 .map(|(_, p)| p.as_str())
                 .collect::<Vec<_>>(),
-            ["/metrics", "/api/ps"]
+            [
+                "/v1/models",
+                "/v1/metrics",
+                "/metrics",
+                "/api/v1/models",
+                "/api/v0/models",
+                "/api/ps"
+            ]
         );
         host.calls.borrow_mut().clear();
         collector.sample(
@@ -1162,6 +2126,8 @@ mod tests {
             .probe(
                 &Probe {
                     host: &host,
+                    ip: Ipv4Addr::LOCALHOST.into(),
+                    gpu_owned: false,
                     port: 8188,
                     deadline: Instant::now() + Duration::from_secs(1),
                     timeout: Duration::from_millis(200),
@@ -1289,6 +2255,44 @@ mod tests {
                 .all(|e| e.container.as_deref() == Some("inference"))
         );
         assert!(!host.calls.borrow().iter().any(|(port, _)| *port == 9002));
+    }
+
+    #[test]
+    fn loopback_socket_owner_overrides_docker_specific_ip_binding() {
+        let mut host = Fake::default();
+        host.links
+            .insert("/proc/42/fd/7".into(), "socket:[555]".into());
+        host.files.insert(
+            "/proc/net/tcp".into(),
+            "0: 0100007F:2328 00000000:0000 0A 0:0 00:0 0 1000 0 555\n1: 020200C0:2328 00000000:0000 0A 0:0 00:0 0 1000 0 556".into(),
+        );
+        host.docker = Some(
+            r#"[{"Id":"abcdef123456","Ports":[{"Type":"tcp","IP":"192.0.2.2","PublicPort":9000}]}]"#.into(),
+        );
+        host.bodies.insert((9000, "/metrics".into()), VLLM.into());
+        let cfg = Config::default();
+        let rows = EngineCollector::new().sample(
+            &host,
+            &Ctx {
+                now_unix_ms: 0,
+                dt_secs: None,
+                cfg: &cfg,
+            },
+            &[
+                process(42, Some(100), None),
+                process(43, Some(200), Some("abcdef123456")),
+            ],
+        );
+        assert_eq!(rows[0].pid, Some(42));
+        assert_eq!(rows[0].container, None);
+        let addrs = host.addrs.borrow();
+        assert!(addrs.contains(&(Ipv4Addr::LOCALHOST.into(), 9000)));
+        assert!(
+            addrs
+                .iter()
+                .filter(|(_, port)| *port == 9000)
+                .all(|(ip, _)| *ip == IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
     }
 
     fn process(pid: u32, gpu: Option<u64>, container: Option<&str>) -> Process {

@@ -268,26 +268,7 @@ impl Redactor {
     }
 
     fn socket_address(&mut self, encoded: &str) -> Option<String> {
-        if !encoded.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return None;
-        }
-        let ip = match encoded.len() {
-            8 => IpAddr::V4(Ipv4Addr::from(
-                u32::from_str_radix(encoded, 16).ok()?.to_le_bytes(),
-            )),
-            32 => {
-                let mut bytes = [0; 16];
-                for (word, chunk) in encoded.as_bytes().as_chunks::<8>().0.iter().enumerate() {
-                    bytes[word * 4..word * 4 + 4].copy_from_slice(
-                        &u32::from_str_radix(std::str::from_utf8(chunk).ok()?, 16)
-                            .ok()?
-                            .to_le_bytes(),
-                    );
-                }
-                IpAddr::V6(Ipv6Addr::from(bytes))
-            }
-            _ => return None,
-        };
+        let ip = crate::source::proc_net_ip(encoded)?;
         Some(match self.ip(ip) {
             IpAddr::V4(ip) => format!("{:08X}", u32::from_le_bytes(ip.octets())),
             IpAddr::V6(ip) => ip
@@ -754,12 +735,12 @@ impl<H: Host> Host for RecordingHost<H> {
             },
         )
     }
-    fn http_get(&self, port: u16, path: &str, timeout: Duration) -> io::Result<String> {
+    fn http_get(&self, ip: IpAddr, port: u16, path: &str, timeout: Duration) -> io::Result<String> {
         self.body(
             &self.dir.join("http").join(port.to_string()),
             path,
             &format!("http:{port}{path}"),
-            self.inner.http_get(port, path, timeout),
+            self.inner.http_get(ip, port, path, timeout),
         )
     }
     fn docker_get(&self, path: &str) -> io::Result<String> {
@@ -898,7 +879,13 @@ mod tests {
                 free_bytes: Some(30),
             })
         }
-        fn http_get(&self, _port: u16, path: &str, _timeout: Duration) -> io::Result<String> {
+        fn http_get(
+            &self,
+            _ip: IpAddr,
+            _port: u16,
+            path: &str,
+            _timeout: Duration,
+        ) -> io::Result<String> {
             if path == "/system_stats" {
                 return Ok(
                     r#"{"system":{"argv":["main.py","--api-key","private-api-key"]}}"#.into(),
@@ -974,16 +961,37 @@ mod tests {
         host.list("/proc").unwrap();
         host.read_link("/proc/12/fd/4").unwrap();
         host.statvfs("/").unwrap();
-        host.http_get(8000, "/metrics", Duration::from_millis(5))
-            .unwrap();
+        host.http_get(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            8000,
+            "/metrics",
+            Duration::from_millis(5),
+        )
+        .unwrap();
         host.docker_get("/containers/json").unwrap();
         host.nvme_smart("nvme0").unwrap();
         assert!(host.read("/proc/1/smaps").is_err());
         assert!(host.docker_get("/denied").is_err());
         assert!(host.nvme_smart("nvme1").is_err());
         assert!(host.statvfs("/boot").is_err());
-        assert!(host.http_get(8000, "/refused", Duration::ZERO).is_err());
-        assert!(host.http_get(8000, "/timeout", Duration::ZERO).is_err());
+        assert!(
+            host.http_get(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                8000,
+                "/refused",
+                Duration::ZERO
+            )
+            .is_err()
+        );
+        assert!(
+            host.http_get(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                8000,
+                "/timeout",
+                Duration::ZERO
+            )
+            .is_err()
+        );
         let fixture = FixtureHost::open(&step, &meta()).unwrap();
         assert_eq!(fixture.read("/proc/meminfo").unwrap(), "MemTotal: 42 kB\n");
         assert_eq!(fixture.list("/proc").unwrap(), ["1", "12"]);
@@ -997,7 +1005,14 @@ mod tests {
             }
         );
         assert_eq!(
-            fixture.http_get(8000, "/metrics", Duration::ZERO).unwrap(),
+            fixture
+                .http_get(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    8000,
+                    "/metrics",
+                    Duration::ZERO
+                )
+                .unwrap(),
             "metric 1\n"
         );
         assert!(
@@ -1025,14 +1040,24 @@ mod tests {
         );
         assert_eq!(
             fixture
-                .http_get(8000, "/refused", Duration::ZERO)
+                .http_get(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    8000,
+                    "/refused",
+                    Duration::ZERO
+                )
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::ConnectionRefused
         );
         assert_eq!(
             fixture
-                .http_get(8000, "/timeout", Duration::ZERO)
+                .http_get(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    8000,
+                    "/timeout",
+                    Duration::ZERO
+                )
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::TimedOut
@@ -1094,7 +1119,13 @@ mod tests {
             "sshd: alice@notty\0"
         );
         host.read("/users").unwrap();
-        host.http_get(8000, "/users", Duration::ZERO).unwrap();
+        host.http_get(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            8000,
+            "/users",
+            Duration::ZERO,
+        )
+        .unwrap();
         host.docker_get("/containers/json").unwrap();
         let fixture = FixtureHost::open(&step, &meta()).unwrap();
         assert_eq!(fixture.read("/proc/13/cmdline").unwrap(), "sshd:");
@@ -1103,7 +1134,14 @@ mod tests {
             "/home/user1001/x alicex alice-test alice_test alice2 root"
         );
         assert_eq!(
-            fixture.http_get(8000, "/users", Duration::ZERO).unwrap(),
+            fixture
+                .http_get(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    8000,
+                    "/users",
+                    Duration::ZERO
+                )
+                .unwrap(),
             "sshd: user1001@notty /home/user1001/x alicex"
         );
         assert_eq!(host.text("alice alice"), "user1001 user1001");
@@ -1405,7 +1443,14 @@ mod tests {
         let fixture = FixtureHost::open(&step, &meta()).unwrap();
         let recorded = fixture.read("/ipv6").unwrap();
         assert_eq!(
-            fixture.http_get(8000, "/ipv6", Duration::ZERO).unwrap(),
+            fixture
+                .http_get(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    8000,
+                    "/ipv6",
+                    Duration::ZERO
+                )
+                .unwrap(),
             recorded
         );
         assert!(!recorded.contains(private));
@@ -1504,7 +1549,14 @@ mod tests {
         host.state.borrow_mut().gpu(&mut raw);
         let replacement = raw.devices.unwrap()[0].uuid.clone().unwrap();
         let fixture = FixtureHost::open(&step, &meta()).unwrap();
-        let body = fixture.http_get(8000, "/metrics", Duration::ZERO).unwrap();
+        let body = fixture
+            .http_get(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                8000,
+                "/metrics",
+                Duration::ZERO,
+            )
+            .unwrap();
         assert!(!body.contains(uuid));
         assert!(body.contains(&replacement));
     }
@@ -1557,19 +1609,43 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let step = dir.path().join("t0");
         let host = RecordingHost::new(Fake, &step, true).unwrap();
-        host.http_get(8188, "/system_stats", Duration::ZERO)
-            .unwrap();
-        host.http_get(8188, "/queue", Duration::ZERO).unwrap();
+        host.http_get(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            8188,
+            "/system_stats",
+            Duration::ZERO,
+        )
+        .unwrap();
+        host.http_get(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            8188,
+            "/queue",
+            Duration::ZERO,
+        )
+        .unwrap();
         let fixture = FixtureHost::open(&step, &meta()).unwrap();
         let system: serde_json::Value = serde_json::from_str(
             &fixture
-                .http_get(8188, "/system_stats", Duration::ZERO)
+                .http_get(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    8188,
+                    "/system_stats",
+                    Duration::ZERO,
+                )
                 .unwrap(),
         )
         .unwrap();
-        let queue: serde_json::Value =
-            serde_json::from_str(&fixture.http_get(8188, "/queue", Duration::ZERO).unwrap())
-                .unwrap();
+        let queue: serde_json::Value = serde_json::from_str(
+            &fixture
+                .http_get(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    8188,
+                    "/queue",
+                    Duration::ZERO,
+                )
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(system, serde_json::json!({"system": {}}));
         assert_eq!(
             queue,

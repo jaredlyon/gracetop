@@ -124,8 +124,9 @@ Rendering changes must remain understandable without color.
 
 - Read-only: no system tuning, privileged writes, dependency installation or
   driver loading. Only `--record` writes files, inside its output directory.
-- Network access is limited to HTTP GETs on `127.0.0.1` and read-only Docker
-  socket GETs. No telemetry, update checks, remote polling or inference requests.
+- Network access is limited to HTTP GETs on `127.0.0.1` or a specific address
+  this machine itself listens on (Docker publish), plus read-only Docker socket
+  GETs. No telemetry, update checks, remote polling or inference requests.
 - Never read machine serial files. Preserve recording redaction and reviewability.
 - Identify sensors and CPU kinds by reported identity, not machine-specific
   hwmon indices or core-number assumptions.

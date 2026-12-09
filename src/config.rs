@@ -124,8 +124,10 @@ impl Default for Config {
     }
 }
 
-/// Default engine ports: vLLM/TRT-LLM 8000, Ollama 11434, llama.cpp 8080, SGLang 30000, ComfyUI 8188.
-pub const DEFAULT_ENGINE_PORTS: &[u16] = &[8000, 11434, 8080, 30000, 8188];
+/// Default ports for supported inference engines and common Spark deployments.
+pub const DEFAULT_ENGINE_PORTS: &[u16] = &[
+    8000, 11434, 8080, 30000, 8188, 1234, 8355, 8123, 9931, 13305,
+];
 
 impl Config {
     /// `$XDG_CONFIG_HOME/gracetop/config.toml`, else `~/.config/gracetop/config.toml`.

@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -33,8 +34,8 @@ pub trait Host {
     /// Target of a symlink, e.g. `/proc/123/fd/4` -> `socket:[5555]`.
     fn read_link(&self, path: &str) -> io::Result<String>;
     fn statvfs(&self, mount: &str) -> io::Result<FsStat>;
-    /// HTTP/1.1 GET http://127.0.0.1:{port}{path}. Returns the body for 2xx, Err otherwise.
-    fn http_get(&self, port: u16, path: &str, timeout: Duration) -> io::Result<String>;
+    /// HTTP/1.1 GET http://{ip}:{port}{path}; ip is loopback or an address this host listens on. Body for 2xx, Err otherwise.
+    fn http_get(&self, ip: IpAddr, port: u16, path: &str, timeout: Duration) -> io::Result<String>;
     /// HTTP GET over /var/run/docker.sock (e.g. "/containers/json"). Err when not accessible.
     fn docker_get(&self, path: &str) -> io::Result<String>;
     /// NVMe SMART / health log for a controller ("nvme0"). Needs root.
@@ -47,6 +48,30 @@ pub trait Host {
     fn take_error(&self) -> Option<io::Error> {
         None
     }
+}
+
+/// Hex address column of /proc/net/tcp{,6} ("0100007F" or 32 hex digits) to an IP.
+pub(crate) fn proc_net_ip(encoded: &str) -> Option<IpAddr> {
+    if !encoded.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(match encoded.len() {
+        8 => IpAddr::V4(Ipv4Addr::from(
+            u32::from_str_radix(encoded, 16).ok()?.to_le_bytes(),
+        )),
+        32 => {
+            let mut bytes = [0; 16];
+            for (word, chunk) in encoded.as_bytes().as_chunks::<8>().0.iter().enumerate() {
+                bytes[word * 4..word * 4 + 4].copy_from_slice(
+                    &u32::from_str_radix(std::str::from_utf8(chunk).ok()?, 16)
+                        .ok()?
+                        .to_le_bytes(),
+                );
+            }
+            IpAddr::V6(Ipv6Addr::from(bytes))
+        }
+        _ => return None,
+    })
 }
 
 pub(crate) const FAILED_SENSOR_RETRY_MS: u64 = 60_000;
@@ -128,8 +153,8 @@ impl Host for TickHost<'_> {
     fn statvfs(&self, mount: &str) -> io::Result<FsStat> {
         self.inner.statvfs(mount)
     }
-    fn http_get(&self, port: u16, path: &str, timeout: Duration) -> io::Result<String> {
-        self.inner.http_get(port, path, timeout)
+    fn http_get(&self, ip: IpAddr, port: u16, path: &str, timeout: Duration) -> io::Result<String> {
+        self.inner.http_get(ip, port, path, timeout)
     }
     fn docker_get(&self, path: &str) -> io::Result<String> {
         self.inner.docker_get(path)
@@ -231,5 +256,31 @@ pub trait GpuSource {
     /// First persistence error of a recording wrapper (taken once); always None otherwise.
     fn take_error(&mut self) -> Option<std::io::Error> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::proc_net_ip;
+
+    #[test]
+    fn proc_net_addresses_decode_little_endian_words() {
+        assert_eq!(
+            proc_net_ip("0364A8C0"),
+            Some("192.168.100.3".parse().unwrap())
+        );
+        assert_eq!(
+            proc_net_ip("00000000000000000000000001000000"),
+            Some("::1".parse().unwrap())
+        );
+        for invalid in [
+            "",
+            "0000000",
+            "GG000000",
+            "é000000",
+            "0000000000000000000000000000000Z",
+        ] {
+            assert_eq!(proc_net_ip(invalid), None);
+        }
     }
 }
