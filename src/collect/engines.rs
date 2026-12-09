@@ -23,7 +23,14 @@ pub struct EngineCollector {
     served: HashMap<u16, (String, String)>,
     backoff: BTreeMap<u16, u64>,
     docker_ports: BTreeMap<u16, (String, IpAddr)>,
+    sticky: BTreeMap<u16, Sticky>,
     docker_after: u64,
+}
+
+struct Sticky {
+    ip: IpAddr,
+    container: Option<String>,
+    process: Option<(u32, u64)>,
 }
 
 type Series = BTreeMap<Vec<String>, f64>;
@@ -89,6 +96,21 @@ impl EngineCollector {
     }
 
     pub fn sample(&mut self, host: &dyn Host, ctx: &Ctx, procs: &[Process]) -> Vec<Engine> {
+        self.sticky.retain(|_, sticky| {
+            if let Some(id) = &sticky.container {
+                procs.iter().any(|process| {
+                    process.container.as_ref().is_some_and(|container| {
+                        id.starts_with(&container.id) || container.id.starts_with(id)
+                    })
+                })
+            } else {
+                sticky.process.is_some_and(|(pid, start_ticks)| {
+                    procs
+                        .iter()
+                        .any(|process| process.pid == pid && process.start_ticks == start_ticks)
+                })
+            }
+        });
         if self
             .last_probe
             .is_some_and(|at| ctx.now_unix_ms.saturating_sub(at) < ctx.cfg.engine_period_ms)
@@ -236,6 +258,7 @@ impl EngineCollector {
             .copied()
             .chain(ctx.cfg.engine_ports.iter().copied())
             .chain(owners.keys().copied())
+            .chain(self.sticky.keys().copied())
             .collect();
         self.cached.retain(|port, _| ports.contains(port));
         self.unprobed
@@ -265,22 +288,61 @@ impl EngineCollector {
             }
             let probe = Probe {
                 host,
-                ip: owners
-                    .get(&port)
-                    .map_or(Ipv4Addr::LOCALHOST.into(), |(_, ip)| *ip),
+                ip: self.probe_ip(port, &owners, &listeners, &ctx.cfg.engine_ports),
                 gpu_owned: owners.contains_key(&port),
                 port,
                 deadline: started + budget,
                 timeout: Duration::from_millis(ctx.cfg.engine_probe_timeout_ms.max(1)),
                 timed_out: Cell::new(false),
             };
+            if !loopback_reachable(probe.ip) && !listeners.contains(&(probe.ip, port)) {
+                self.cached.remove(&port);
+                self.unprobed.remove(&port);
+                continue;
+            }
             self.next_port = Some(port.saturating_add(1));
             match self.probe(&probe, ctx.now_unix_ms) {
                 Ok(Some(mut engine)) => {
+                    if !DEFAULT_ENGINE_PORTS.contains(&port)
+                        && !ctx.cfg.engine_ports.contains(&port)
+                        && let Some((process, ip)) = owners.get(&port)
+                    {
+                        self.sticky.insert(
+                            port,
+                            Sticky {
+                                ip: *ip,
+                                container: process.container.as_ref().map(|c| c.id.clone()),
+                                process: process
+                                    .container
+                                    .is_none()
+                                    .then_some((process.pid, process.start_ticks)),
+                            },
+                        );
+                    }
                     let process = owners.get(&port).map(|(process, _)| *process).or_else(|| {
                         procs
                             .iter()
                             .filter(|p| p.engine.as_deref() == Some(engine.kind.as_str()))
+                            .filter(|p| {
+                                !owners.iter().any(|(&other_port, (owner, _))| {
+                                    other_port != port && owner.pid == p.pid
+                                })
+                            })
+                            .filter(|p| {
+                                !p.container.as_ref().is_some_and(|container| {
+                                    self.docker_ports
+                                        .iter()
+                                        .map(|(&port, (id, _))| (port, id.as_str()))
+                                        .chain(self.sticky.iter().filter_map(|(&port, sticky)| {
+                                            sticky.container.as_deref().map(|id| (port, id))
+                                        }))
+                                        .any(|(other_port, id)| {
+                                            other_port != port
+                                                && (id.starts_with(&container.id)
+                                                    || container.id.starts_with(id))
+                                        })
+                                })
+                            })
                             .max_by_key(|p| {
                                 (
                                     p.gpu_bytes.as_ref().and_then(Val::get),
@@ -331,6 +393,32 @@ impl EngineCollector {
         self.cached.values().cloned().collect()
     }
 
+    fn probe_ip(
+        &self,
+        port: u16,
+        owners: &BTreeMap<u16, (&Process, IpAddr)>,
+        listeners: &BTreeSet<(IpAddr, u16)>,
+        cfg_ports: &[u16],
+    ) -> IpAddr {
+        if let Some((_, ip)) = owners.get(&port) {
+            return *ip;
+        }
+        if let Some(sticky) = self.sticky.get(&port) {
+            return sticky.ip;
+        }
+        if (DEFAULT_ENGINE_PORTS.contains(&port) || cfg_ports.contains(&port))
+            && !listeners
+                .iter()
+                .any(|(ip, listener_port)| *listener_port == port && loopback_reachable(*ip))
+            && let Some((ip, _)) = listeners
+                .iter()
+                .find(|(_, listener_port)| *listener_port == port)
+        {
+            return *ip;
+        }
+        Ipv4Addr::LOCALHOST.into()
+    }
+
     fn probe(&mut self, probe: &Probe<'_>, now: u64) -> io::Result<Option<Engine>> {
         let result = self.probe_engine(probe, now);
         match &result {
@@ -342,6 +430,7 @@ impl EngineCollector {
             }
             Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
                 self.trtllm_ports.remove(&probe.port);
+                self.sticky.remove(&probe.port);
             }
             _ => {}
         }
@@ -406,14 +495,16 @@ impl EngineCollector {
             }
             Err(_) => None,
         };
-        let card = models
+        let data = models
             .as_ref()
-            .and_then(|json| json.get("data")?.as_array()?.first());
+            .and_then(|json| json.get("data")?.as_array());
+        let card = data.and_then(|data| pick_model_card(data));
         let id = card
             .and_then(|card| card.get("id")?.as_str())
-            .filter(|id| !id.is_empty())
-            .map(sanitize);
-        let owned_by = card.and_then(|card| card.get("owned_by")?.as_str());
+            .map(display_model_id);
+        let owned_by = card
+            .and_then(|card| card.get("owned_by")?.as_str())
+            .or_else(|| data?.first()?.get("owned_by")?.as_str());
         if owned_by == Some("tensorrt_llm") {
             self.trtllm_ports.insert(probe.port);
         }
@@ -498,11 +589,9 @@ impl EngineCollector {
                             model.get("loaded_instances").and_then(Value::as_array)
                         {
                             lmstudio = true;
-                            loaded.extend(
-                                instances.iter().filter_map(|instance| {
-                                    instance.get("id")?.as_str().map(sanitize)
-                                }),
-                            );
+                            loaded.extend(instances.iter().filter_map(|instance| {
+                                instance.get("id")?.as_str().map(display_model_id)
+                            }));
                         }
                     }
                 }
@@ -522,7 +611,7 @@ impl EngineCollector {
                                 if state == "loaded"
                                     && let Some(id) = model.get("id").and_then(Value::as_str)
                                 {
-                                    loaded.push(sanitize(id));
+                                    loaded.push(display_model_id(id));
                                 }
                             }
                         }
@@ -627,13 +716,10 @@ impl EngineCollector {
             .ok()
             .and_then(|body| serde_json::from_str::<Value>(&body).ok())
             .and_then(|json| {
-                json.get("data")?
-                    .as_array()?
-                    .first()?
+                pick_model_card(json.get("data")?.as_array()?)?
                     .get("id")?
                     .as_str()
-                    .filter(|id| !id.is_empty())
-                    .map(sanitize)
+                    .map(display_model_id)
             })
             .or_else(|| label.map(|label| shorten_model(label)));
         if let Some(served) = served {
@@ -811,6 +897,42 @@ impl EngineCollector {
         );
         engine
     }
+}
+
+fn display_model_id(id: &str) -> String {
+    if ["/", "./", "../", "~/"]
+        .iter()
+        .any(|prefix| id.starts_with(prefix))
+    {
+        let file = id.rsplit('/').next().unwrap_or(id);
+        if file
+            .get(file.len().saturating_sub(5)..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".gguf"))
+        {
+            sanitize(&file[..file.len() - 5])
+        } else {
+            shorten_model(id)
+        }
+    } else {
+        sanitize(id)
+    }
+}
+
+fn pick_model_card(data: &[Value]) -> Option<&Value> {
+    let has_id = |card: &&Value| {
+        card.get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+    };
+    data.iter()
+        .filter(has_id)
+        .find(|card| {
+            card.get("id").and_then(Value::as_str) != Some("default")
+                && card
+                    .get("status")
+                    .is_none_or(|status| status.as_str() == Some("loaded"))
+        })
+        .or_else(|| data.iter().find(has_id))
 }
 
 fn shorten_model(label: &str) -> String {
@@ -1465,6 +1587,408 @@ mod tests {
     }
 
     #[test]
+    fn model_ids_shorten_only_paths_and_strip_one_gguf_suffix() {
+        for (id, expected) in [
+            ("/models/qwen.Q8_0.gguf", "qwen.Q8_0"),
+            (
+                "/root/.cache/huggingface/hub/models--Qwen--Qwen3-0.6B/snapshots/abc",
+                "Qwen/Qwen3-0.6B",
+            ),
+            (
+                "/root/.cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B-Instruct-GGUF/snapshots/abc/qwen2.5-0.5b-instruct-q8_0.gguf",
+                "qwen2.5-0.5b-instruct-q8_0",
+            ),
+            ("Qwen/Qwen3-0.6B", "Qwen/Qwen3-0.6B"),
+            ("./m.GGUF", "m"),
+            ("../m.gguf.gguf", "m.gguf"),
+            ("~/models/m.gguf", "m"),
+            ("m.gguf", "m.gguf"),
+            ("/models/日本語", "日本語"),
+            ("Qwen/a\nmodel", "Qwen/a?model"),
+        ] {
+            assert_eq!(display_model_id(id), expected);
+        }
+    }
+
+    #[test]
+    fn model_cards_prefer_loaded_non_default_ids_then_first_valid_id() {
+        for (data, expected) in [
+            (
+                serde_json::json!([{"id":"default"},{"id":"Qwen/Qwen3-0.6B"}]),
+                Some("Qwen/Qwen3-0.6B"),
+            ),
+            (
+                serde_json::json!([{"id":"a","status":"unloaded"},{"id":"b","status":"loaded"}]),
+                Some("b"),
+            ),
+            (serde_json::json!([{"id":"default"}]), Some("default")),
+            (
+                serde_json::json!([{"id":""},{"id":7},{"id":"a","status":null},{"id":"b"}]),
+                Some("b"),
+            ),
+            (
+                serde_json::json!([{"id":""},{"id":"a","status":"unloaded"}]),
+                Some("a"),
+            ),
+            (serde_json::json!([{},{"id":""},{"id":7}]), None),
+            (serde_json::json!([]), None),
+        ] {
+            assert_eq!(
+                pick_model_card(data.as_array().unwrap()).and_then(|card| card.get("id")?.as_str()),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn model_card_selection_and_path_display_reach_probed_rows() {
+        for (body, gpu_owned, metrics, kind, expected) in [
+            (
+                r#"{"data":[{"id":"/models/qwen.Q8_0.gguf","owned_by":"llamacpp"}]}"#,
+                false,
+                None,
+                "llamacpp",
+                "qwen.Q8_0",
+            ),
+            (
+                r#"{"data":[{"id":"default","owned_by":"llamacpp"},{"id":"./m.GGUF"}]}"#,
+                false,
+                None,
+                "llamacpp",
+                "m",
+            ),
+            (
+                r#"{"data":[{"id":"default","owned_by":"sglang"},{"id":"Qwen/Qwen3-0.6B","owned_by":"llamacpp","status":"loaded"}]}"#,
+                false,
+                None,
+                "llamacpp",
+                "Qwen/Qwen3-0.6B",
+            ),
+            (
+                r#"{"data":[{"id":"default"},{"id":"./m.GGUF"}]}"#,
+                true,
+                None,
+                "openai",
+                "m",
+            ),
+            (
+                r#"{"data":[{"id":"default"},{"id":"./m.GGUF"}]}"#,
+                false,
+                Some(VLLM),
+                "vllm",
+                "m",
+            ),
+        ] {
+            let mut host = Fake::default();
+            host.bodies.insert((9000, "/v1/models".into()), body.into());
+            if let Some(metrics) = metrics {
+                host.bodies
+                    .insert((9000, "/metrics".into()), metrics.into());
+            }
+            let mut collector = EngineCollector::new();
+            let row = probe_port(&mut collector, &host, gpu_owned).unwrap();
+            assert_eq!(row.kind, kind);
+            assert_eq!(row.model.as_deref(), Some(expected));
+            if metrics.is_some() {
+                collector.cached.insert(9000, row);
+                host.bodies.insert(
+                    (9000, "/metrics".into()),
+                    VLLM.replace("example-model", "replacement"),
+                );
+                host.bodies.insert(
+                    (9000, "/v1/models".into()),
+                    r#"{"data":[{"id":"default"},{"id":"../replacement.GGUF","status":"loaded"}]}"#
+                        .into(),
+                );
+                let row = probe_port(&mut collector, &host, gpu_owned).unwrap();
+                assert_eq!(row.model.as_deref(), Some("replacement"));
+            }
+        }
+    }
+
+    #[test]
+    fn native_specific_ip_listener_is_probed_unless_loopback_is_available() {
+        let specific: IpAddr = "192.0.2.10".parse().unwrap();
+        for (port, configured) in [(11434, false), (18434, true)] {
+            for loopback in [false, true] {
+                let mut host = Fake::default();
+                let mut sockets =
+                    format!("0: 0A0200C0:{port:04X} 00000000:0000 0A 0:0 00:0 0 1000 0 555");
+                if loopback {
+                    sockets.push_str(&format!(
+                        "\n1: 0100007F:{port:04X} 00000000:0000 0A 0:0 00:0 0 1000 0 556"
+                    ));
+                }
+                host.files.insert("/proc/net/tcp".into(), sockets);
+                host.bodies
+                    .insert((port, "/api/ps".into()), r#"{"models":[]}"#.into());
+                let cfg = Config {
+                    engine_ports: if configured { vec![port] } else { Vec::new() },
+                    ..Config::default()
+                };
+                let rows = EngineCollector::new().sample(
+                    &host,
+                    &Ctx {
+                        now_unix_ms: 0,
+                        dt_secs: None,
+                        cfg: &cfg,
+                    },
+                    &[],
+                );
+                assert_eq!(rows.len(), 1);
+                assert_eq!((rows[0].port, rows[0].kind.as_str()), (port, "ollama"));
+                let expected = if loopback {
+                    Ipv4Addr::LOCALHOST.into()
+                } else {
+                    specific
+                };
+                let addrs = host.addrs.borrow();
+                assert!(addrs.contains(&(expected, port)));
+                assert!(
+                    addrs
+                        .iter()
+                        .filter(|(_, p)| *p == port)
+                        .all(|(ip, _)| *ip == expected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn probe_ip_prefers_owner_then_sticky_then_ordered_local_listeners() {
+        let mut collector = EngineCollector::new();
+        let mut owners = BTreeMap::new();
+        let ip: IpAddr = "192.0.2.10".parse().unwrap();
+        let later: IpAddr = "192.0.2.20".parse().unwrap();
+        let ipv6: IpAddr = "2001:db8::1".parse().unwrap();
+        let mut listeners = BTreeSet::from([(later, 18434), (ipv6, 18434), (ip, 18434)]);
+        assert_eq!(collector.probe_ip(18434, &owners, &listeners, &[18434]), ip);
+        assert_eq!(
+            collector.probe_ip(18434, &owners, &listeners, &[]),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        listeners.insert((Ipv4Addr::LOCALHOST.into(), 18434));
+        assert_eq!(
+            collector.probe_ip(18434, &owners, &listeners, &[18434]),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        collector.sticky.insert(
+            18434,
+            Sticky {
+                ip: later,
+                container: None,
+                process: Some((42, 1)),
+            },
+        );
+        assert_eq!(
+            collector.probe_ip(18434, &owners, &listeners, &[18434]),
+            later
+        );
+        let owner = process(42, Some(100), None);
+        owners.insert(18434, (&owner, ip));
+        assert_eq!(collector.probe_ip(18434, &owners, &listeners, &[18434]), ip);
+    }
+
+    #[test]
+    fn sticky_docker_engine_survives_unload_until_container_exits() {
+        let mut host = Fake::default();
+        let listener = "0: 0A0200C0:4802 00000000:0000 0A 0:0 00:0 0 1000 0 555";
+        host.files.insert("/proc/net/tcp".into(), listener.into());
+        host.docker = Some(
+            r#"[{"Id":"abcdef1234567890","Ports":[{"Type":"tcp","IP":"192.0.2.10","PublicPort":18434}]}]"#.into(),
+        );
+        host.bodies.insert(
+            (18434, "/api/ps".into()),
+            r#"{"models":[{"name":"qwen","size":100}]}"#.into(),
+        );
+        let cfg = Config::default();
+        let mut collector = EngineCollector::new();
+        let gpu = process(42, Some(100), Some("abcdef123456"));
+        let mut api = process(43, None, Some("abcdef1234567890"));
+        api.engine = Some("ollama".into());
+        let rows = collector.sample(
+            &host,
+            &Ctx {
+                now_unix_ms: 0,
+                dt_secs: None,
+                cfg: &cfg,
+            },
+            &[gpu, api.clone()],
+        );
+        assert_eq!(rows[0].loaded_models[0].name, "qwen");
+        assert_eq!(rows[0].pid, Some(42));
+        host.bodies
+            .insert((18434, "/api/ps".into()), r#"{"models":[]}"#.into());
+        for now in [5000, 10000, 15000] {
+            host.calls.borrow_mut().clear();
+            host.addrs.borrow_mut().clear();
+            if now == 10000 {
+                host.files.clear();
+            } else {
+                host.files.insert("/proc/net/tcp".into(), listener.into());
+            }
+            let rows = collector.sample(
+                &host,
+                &Ctx {
+                    now_unix_ms: now,
+                    dt_secs: None,
+                    cfg: &cfg,
+                },
+                std::slice::from_ref(&api),
+            );
+            if now == 10000 {
+                assert!(rows.is_empty());
+                assert!(!host.calls.borrow().iter().any(|(port, _)| *port == 18434));
+            } else {
+                assert_eq!((rows[0].port, rows[0].kind.as_str()), (18434, "ollama"));
+                assert!(rows[0].loaded_models.is_empty());
+                assert_eq!(rows[0].pid, Some(43));
+                assert!(
+                    host.addrs
+                        .borrow()
+                        .contains(&("192.0.2.10".parse().unwrap(), 18434))
+                );
+            }
+        }
+        host.calls.borrow_mut().clear();
+        let rows = collector.sample(
+            &host,
+            &Ctx {
+                now_unix_ms: 20000,
+                dt_secs: None,
+                cfg: &cfg,
+            },
+            &[],
+        );
+        assert!(rows.is_empty());
+        assert!(!host.calls.borrow().iter().any(|(port, _)| *port == 18434));
+    }
+
+    #[test]
+    fn sticky_process_requires_same_start_time_and_refusal_drops_port() {
+        for refused in [false, true] {
+            let mut host = Fake::default();
+            host.links
+                .insert("/proc/42/fd/7".into(), "socket:[555]".into());
+            host.files.insert(
+                "/proc/net/tcp".into(),
+                "0: 0100007F:4802 00000000:0000 0A 0:0 00:0 0 1000 0 555".into(),
+            );
+            host.bodies
+                .insert((18434, "/api/ps".into()), r#"{"models":[]}"#.into());
+            let cfg = Config::default();
+            let mut collector = EngineCollector::new();
+            let owner = process(42, Some(100), None);
+            collector.sample(
+                &host,
+                &Ctx {
+                    now_unix_ms: 0,
+                    dt_secs: None,
+                    cfg: &cfg,
+                },
+                &[owner],
+            );
+            host.links.clear();
+            let mut survivor = process(42, None, None);
+            if !refused {
+                survivor.start_ticks = 2;
+            }
+            let rows = collector.sample(
+                &host,
+                &Ctx {
+                    now_unix_ms: 5000,
+                    dt_secs: None,
+                    cfg: &cfg,
+                },
+                std::slice::from_ref(&survivor),
+            );
+            if refused {
+                assert_eq!(rows[0].kind, "ollama");
+                host.errors.insert(
+                    (18434, "/v1/models".into()),
+                    io::ErrorKind::ConnectionRefused,
+                );
+                assert!(
+                    collector
+                        .sample(
+                            &host,
+                            &Ctx {
+                                now_unix_ms: 10000,
+                                dt_secs: None,
+                                cfg: &cfg
+                            },
+                            std::slice::from_ref(&survivor),
+                        )
+                        .is_empty()
+                );
+            } else {
+                assert!(rows.is_empty());
+            }
+            host.calls.borrow_mut().clear();
+            collector.sample(
+                &host,
+                &Ctx {
+                    now_unix_ms: 15000,
+                    dt_secs: None,
+                    cfg: &cfg,
+                },
+                &[survivor],
+            );
+            assert!(!host.calls.borrow().iter().any(|(port, _)| *port == 18434));
+        }
+    }
+
+    #[test]
+    fn sticky_generic_openai_still_requires_current_gpu_owner() {
+        let mut host = Fake::default();
+        host.links
+            .insert("/proc/42/fd/7".into(), "socket:[555]".into());
+        host.files.insert(
+            "/proc/net/tcp".into(),
+            "0: 0100007F:4802 00000000:0000 0A 0:0 00:0 0 1000 0 555".into(),
+        );
+        host.bodies.insert(
+            (18434, "/v1/models".into()),
+            r#"{"data":[{"id":"model"}]}"#.into(),
+        );
+        let cfg = Config::default();
+        let mut collector = EngineCollector::new();
+        let mut owner = process(42, Some(100), None);
+        let rows = collector.sample(
+            &host,
+            &Ctx {
+                now_unix_ms: 0,
+                dt_secs: None,
+                cfg: &cfg,
+            },
+            std::slice::from_ref(&owner),
+        );
+        assert_eq!(rows[0].kind, "openai");
+        owner.gpu_bytes = None;
+        assert!(
+            collector
+                .sample(
+                    &host,
+                    &Ctx {
+                        now_unix_ms: 5000,
+                        dt_secs: None,
+                        cfg: &cfg
+                    },
+                    &[owner],
+                )
+                .is_empty()
+        );
+        assert!(
+            host.calls
+                .borrow()
+                .iter()
+                .filter(|(port, path)| *port == 18434 && path == "/v1/models")
+                .count()
+                >= 2
+        );
+    }
+
+    #[test]
     fn listen_parses_ipv4_ipv6_and_ignores_established() {
         let text = "  sl  local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n 0: 0100007F:1F40 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 555 1\n 1: 00000000000000000000000000000000:72F0 00000000000000000000000000000000:0000 0A 0:0 00:0 0 1000 0 666\n 2: 0100007F:1F90 00000000:0000 01 0:0 00:0 0 1000 0 777\n malformed";
         assert_eq!(
@@ -1744,6 +2268,16 @@ mod tests {
                 "/api/v0/models",
                 r#"{"data":[{"id":"unloaded","state":"not-loaded"},{"id":"loaded","state":"loaded"}]}"#,
                 Some("loaded"),
+            ),
+            (
+                "/api/v1/models",
+                r#"{"models":[{"loaded_instances":[{"id":"/models/first.gguf"},{"id":"Qwen/Qwen3-0.6B"}]}]}"#,
+                Some("first, Qwen/Qwen3-0.6B"),
+            ),
+            (
+                "/api/v0/models",
+                r#"{"data":[{"id":"./legacy.GGUF","state":"loaded"}]}"#,
+                Some("legacy"),
             ),
         ] {
             let mut host = Fake::default();
@@ -2194,6 +2728,79 @@ mod tests {
         let engines = EngineCollector::new().sample(&host, &ctx, &procs[1..2]);
         assert_eq!(engines[0].pid, None);
         assert_eq!(engines[0].container, None);
+    }
+
+    #[test]
+    fn native_ollama_does_not_borrow_another_ports_owner_or_container() {
+        let cfg = Config::default();
+        for docker in [false, true] {
+            let mut host = Fake::default();
+            let native = "0: 0A0200C0:2CAA 00000000:0000 0A 0:0 00:0 0 1000 0 555";
+            let published = "1: 0A0200C0:4802 00000000:0000 0A 0:0 00:0 0 1000 0 556";
+            host.files
+                .insert("/proc/net/tcp".into(), format!("{native}\n{published}"));
+            let mut gpu = process(42, Some(100), docker.then_some("abcdef123456"));
+            gpu.engine = Some("ollama".into());
+            if docker {
+                gpu.container.as_mut().unwrap().name = Some("container-ollama".into());
+                host.docker = Some(
+                    r#"[{"Id":"abcdef1234567890","Ports":[{"Type":"tcp","IP":"192.0.2.10","PublicPort":18434}]}]"#.into(),
+                );
+            } else {
+                host.links
+                    .insert("/proc/42/fd/7".into(), "socket:[556]".into());
+                host.files.insert(
+                    "/proc/net/tcp".into(),
+                    format!("{native}\n1: 0100007F:4802 00000000:0000 0A 0:0 00:0 0 1000 0 556"),
+                );
+            }
+            let mut api = process(43, None, Some("abcdef1234567890"));
+            api.engine = Some("ollama".into());
+            for port in [11434, 18434] {
+                host.bodies
+                    .insert((port, "/api/ps".into()), r#"{"models":[]}"#.into());
+            }
+            let mut collector = EngineCollector::new();
+            let procs = if docker {
+                vec![gpu, api.clone()]
+            } else {
+                vec![gpu]
+            };
+            let rows = collector.sample(
+                &host,
+                &Ctx {
+                    now_unix_ms: 0,
+                    dt_secs: None,
+                    cfg: &cfg,
+                },
+                &procs,
+            );
+            let native_row = rows.iter().find(|row| row.port == 11434).unwrap();
+            assert_eq!(native_row.pid, None);
+            assert_eq!(native_row.container, None);
+            let container_row = rows.iter().find(|row| row.port == 18434).unwrap();
+            assert_eq!(container_row.pid, Some(42));
+            assert_eq!(
+                container_row.container.as_deref(),
+                docker.then_some("container-ollama")
+            );
+            if docker {
+                // Only sticky attribution remains after the specific listener disappears.
+                host.files.insert("/proc/net/tcp".into(), native.into());
+                let rows = collector.sample(
+                    &host,
+                    &Ctx {
+                        now_unix_ms: 5000,
+                        dt_secs: None,
+                        cfg: &cfg,
+                    },
+                    &[api],
+                );
+                let native_row = rows.iter().find(|row| row.port == 11434).unwrap();
+                assert_eq!(native_row.pid, None);
+                assert_eq!(native_row.container, None);
+            }
+        }
     }
 
     #[test]

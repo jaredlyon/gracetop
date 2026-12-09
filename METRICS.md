@@ -384,26 +384,54 @@ overlay also repeats disk temperature and SMART fields documented above.
 
 ## Engines
 
-Engine discovery uses **HTTP GETs only**, normally to `127.0.0.1:{port}`.
-Default and configured ports are supplemented by listening sockets linked from
-GPU processes' `/proc/{pid}/fd` (or another process in the same container) to
-`/proc/net/tcp{,6}` (`0A` state, wildcard or loopback bindings), and TCP
-`PublicPort` mappings in Docker `GET /containers/json` over `/var/run/docker.sock`.
-Docker bindings with IP `""`, `0.0.0.0`, `::`, `127.0.0.1`, or
-`::ffff:127.0.0.1` are probed through `127.0.0.1`. A Docker port published on
-another specific IP is probed **at that IP only if the same IP:port is a LISTEN
-socket on this host and the port's owner came from that binding's container**.
-If a wildcard/loopback socket already supplies the owner, probe `127.0.0.1`
-instead. Traffic **never leaves this machine**. A loopback mapping wins when
-both kinds of binding publish the same port. Specific-IP discovery needs Docker's
-userland-proxy listener; it cannot find such a publish with
-`userland-proxy=false`. Fixtures and recordings key HTTP bodies by port, not IP.
+Engine discovery uses **HTTP GETs only**, to loopback or an address this machine
+itself listens on. Default and configured ports are supplemented by listening
+sockets linked from GPU processes' `/proc/{pid}/fd` (or another process in the
+same container) to `/proc/net/tcp{,6}` (`0A` state, wildcard or loopback bindings),
+and TCP `PublicPort` mappings in Docker `GET /containers/json` over
+`/var/run/docker.sock`. Docker bindings with IP `""`, `0.0.0.0`, `::`,
+`127.0.0.1`, or `::ffff:127.0.0.1` use `127.0.0.1`. A Docker port published
+on another specific IP supplies an owner at that IP only if the same IP:port is
+a LISTEN socket on this host and the owner came from that binding's container.
+A wildcard/loopback socket owner or loopback Docker mapping takes precedence.
+Specific-IP Docker discovery needs Docker's userland-proxy listener; it cannot
+find such a publish with `userland-proxy=false`.
+
+For each port, choose the probe IP in this order:
+
+1. The owner's IP (Docker binding or socket owner).
+2. The sticky IP retained for a previously identified engine, as described below.
+3. For a default or configured port only, if no listener on that port is
+   `loopback_reachable` (wildcard, `127.0.0.1`, or `::ffff:127.0.0.1`), use
+   the first other local, specific LISTEN address on that port: all IPv4 before
+   IPv6, then ascending address order. This also discovers native engines
+   listening only on a specific local IP.
+4. `127.0.0.1`.
+
+Only a current owner makes a port GPU-owned; a sticky entry or specific-IP
+listener alone does not qualify for generic `openai` identification.
+Traffic **never leaves this machine**. Fixtures and recordings key HTTP bodies
+by port, not IP, and never store probe IPs.
 
 Default ports, in configuration order: **8000, 11434, 8080, 30000, 8188, 1234,
 8355, 8123, 9931, 13305**. These cover common vLLM/TRT-LLM/NIM/Dynamo, Ollama,
 llama.cpp, SGLang, ComfyUI, LM Studio/mistral.rs, Spark TRT-LLM deployments,
 current llama.cpp, and Lemonade ports; a port number alone never identifies an
 engine. `engine_ports` adds ports rather than replacing these defaults.
+
+A port outside the default and configured lists becomes **sticky** only when
+an engine is positively identified there through a current owner. Save or
+refresh its probe IP and the owner's container ID, or `(pid, start_ticks)` when
+there is no container. Sticky ports remain in the probe set after a model
+unloads or its GPU process disappears, while the same container or process
+lives. Each sample drops a container entry if no process has a matching
+container ID (either ID may be a prefix of the other), or a process entry if no
+process has both the same PID and start ticks. A `ConnectionRefused` probe also
+drops the entry. A sticky row without a current owner uses the existing
+engine-tag fallback for PID/container association, not the saved identity.
+A sticky port remembered at a specific (non-loopback) IP is probed only while
+that IP:port still has a LISTEN socket on this machine. Otherwise probing is
+skipped and resumes when the listener returns.
 
 ### Identification and passive-only limits
 
@@ -412,7 +440,12 @@ Known Prometheus kinds use their appropriate endpoint on later probes:
 kinds → `/metrics`. An unsuccessful or no-longer-matching scrape falls through
 to full identification unless the error is terminal. Full identification tries:
 
-1. `/v1/models`, retaining the first `data[0].id` and `data[0].owned_by`.
+1. `/v1/models`: pick the first `data[]` entry whose `id` is a nonempty string
+   other than `"default"` and whose `status` is absent or equals `"loaded"`.
+   If none qualifies, pick the first entry with a nonempty string `id`.
+   Read `owned_by` from the picked card, falling back to `data[0].owned_by`.
+   This selection applies everywhere a single model ID is read from
+   `/v1/models`, including refreshes.
    HTTP 401/404 and malformed bodies do not themselves identify an engine.
    Connection refusal or interruption aborts this step's probe; a timeout or
    WouldBlock does not: continue identification without an ID/ownership marker.
@@ -485,7 +518,7 @@ the first parsed `model_name`, not a per-model breakdown.
 | --- | --- | --- | --- |
 | Engine kind | `E.kind` | Endpoint identification above: `vllm`, `sglang`, `llamacpp`, `trtllm`, `ollama`, `comfyui`, `lmstudio`, `nim`, `dynamo`, `mistralrs`, `lemonade`, `openai` | Failed discovery → no row. Heuristic, not executable verification. |
 | `kind:port` | `E.port` | Probed TCP port number | Always present per row; not a process ID. |
-| Model | `E.model` | Sanitized nonempty `/v1/models` `data[0].id` for identified kinds; Prometheus `model_name` label is the fallback when the model API is refused/unavailable. LM Studio uses the loaded IDs above | `null` when neither source supplies a model, and for Ollama/ComfyUI. HF cache label segments `models--org--name` become `org/name` (preserving later `--`); other labels that are paths use the last nonempty component, bare labels stay unchanged. Multiple labelled models are not separate rows. |
+| Model | `E.model` | Selected `/v1/models` ID as above, normalized as below; Prometheus `model_name` label is the fallback when the model API is refused/unavailable. LM Studio uses its loaded IDs, normalized individually before joining | `null` when neither source supplies a model, and for Ollama/ComfyUI. Multiple labelled models are not separate rows. |
 | `run` / `wait` | `E.running`, `E.waiting` | Sum of each selected running/waiting gauge across label sets; ComfyUI `/queue` lengths `queue_running`, `queue_pending` | Missing gauge/invalid queue → `"not supported"`; Ollama, LM Studio and generic `openai` unsupported. See enablement reasons below. |
 | `KV …%` | `E.kv_cache_pct` | Selected fraction gauge maximum ×100; mistral.rs uses summed used blocks / summed total blocks ×100 when total >0 | Missing/invalid → `"not supported"`; Ollama/LM Studio/ComfyUI/generic `openai` unsupported. Not total GPU memory usage. |
 | `… tok/s` (generation); prompt throughput (JSON-only) | `E.prompt_tokens_per_s`, `E.gen_tokens_per_s` | Sum of per-series counter deltas below ×1000 / elapsed milliseconds between probes | Missing counter → `"not supported"`; first probe, changed series/kind/model, any series reset, or nonpositive elapsed → `"warming up"`. These average between probes, not sampler ticks or per-request latency. |
@@ -499,6 +532,26 @@ use the exact reason `"start with --metrics"` for `llamacpp`,
 `"enable return_perf_metrics"` for `trtllm`. Other unsupported/missing metric
 fields use `"not supported"`; unknown is never replaced with zero.
 
+For any non-Ollama row, when **all five** fields `running`, `waiting`,
+`kv_cache_pct`, `prompt_tokens_per_s`, and `gen_tokens_per_s` are
+`Val::Unavailable(r)` with the **same** reason, and that reason is neither
+`"not supported"` nor `"warming up"`, the TUI renders exactly
+`  metrics off: <reason>` after the model, then the container ` [name]` if
+present, instead of the KV meter, run/wait counts, graph and tok/s rate.
+Mixed reasons or either excluded reason keep the normal row. Text is clipped
+to the row width; JSON unavailable fields and schema are unchanged.
+
+Model IDs from every `/v1/models` read and LM Studio's loaded IDs use
+`display_model_id`: for IDs starting with `/`, `./`, `../`, or `~/`, a last
+component ending in `.gguf` (ASCII case-insensitive) shows as that file name
+without `.gguf`, keeping the quantization in view; other path-like IDs pass through
+`shorten_model`.
+`shorten_model` turns an HF cache path segment `models--org--name` into
+`org/name` (preserving later `--`); otherwise it takes the last nonempty path
+component, with sanitization. Other IDs are sanitized but otherwise unchanged:
+`Qwen/Qwen3-0.6B` stays intact. These normalized values appear in both JSON
+and the TUI. Prometheus fallback labels retain their existing shortening rules.
+
 The served ID or shortened fallback is cached per port and metrics label while
 the engine remains cached. Initial identification seeds that cache from the
 already-read `/v1/models` response rather than fetching it twice. A changed
@@ -510,8 +563,9 @@ failed/malformed/empty refresh responses keep the label fallback; timed-out or
 budget-interrupted refreshes retry next probe. A served-model refresh failure
 does not put an otherwise detected engine into the port's timeout backoff.
 
-Generic engine rows allocate space in this priority order: `kind:port`,
-`run`/`wait`, KV, `[container]`, model, then generation `tok/s` graph and rate.
+Except for the `metrics off: <reason>` row above, generic engine rows allocate
+space in this priority order: `kind:port`, `run`/`wait`, KV, `[container]`,
+model, then generation `tok/s` graph and rate.
 Container names longer than 12 characters are shortened to at most 12 including
 `…`; the brackets are additional. Long models end in `…`; the model is omitted
 when fewer than eight columns remain after higher-priority reservations.

@@ -78,9 +78,14 @@ The engines panel recognizes vLLM (`vllm`), SGLang (`sglang`), llama.cpp
 LM Studio (`lmstudio`), NVIDIA NIM (`nim`), Dynamo (`dynamo`), mistral.rs
 (`mistralrs`), and Lemonade (`lemonade`). A GPU-owned OpenAI-compatible port can
 also show a generic `openai` row. Ollama shows resident models and LM Studio
-shows loaded model IDs, not request/KV/token metrics. See
-[Engines in METRICS.md](METRICS.md#engines) for detection, enablement hints,
-default ports, and unsupported fields.
+shows loaded model IDs, not request/KV/token metrics. Default/configured ports
+also cover native engines listening only on a specific local IP. Once an engine
+is identified on a GPU-owned non-default/non-configured port, probing continues
+while the same container or process lives, unless the connection is refused.
+Rows with a shared metrics-enablement reason show `metrics off: <reason>`;
+path-like model IDs are shortened, and `/v1/models` prefers loaded,
+non-`default` IDs. See [Engines in METRICS.md](METRICS.md#engines) for the exact
+selection rules, detection, default ports, and unsupported fields.
 
 ## Install
 
@@ -278,9 +283,10 @@ See [METRICS.md](METRICS.md) for every field's source, formula, unavailable reas
 - Root-only SMART signals say “needs root”. Access is never elevated.
 - No telemetry, update checks, remote peer polling or tuning. Only HTTP GETs to
   loopback, or to an address this machine itself listens on, plus Docker-socket
-  GETs are used for engine discovery. Specific-IP Docker bindings require a
-  matching local LISTEN socket; traffic never leaves this machine. No system
-  settings or devices are changed. Only `--record` writes files, inside its output directory.
+  GETs are used for engine discovery. Specific-IP Docker bindings and native
+  listeners require a matching local LISTEN socket; traffic never leaves this
+  machine. No system settings or devices are changed. Only `--record` writes
+  files, inside its output directory.
 
 ## Packaging
 
