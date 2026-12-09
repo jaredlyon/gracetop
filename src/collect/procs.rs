@@ -169,7 +169,12 @@ impl ProcCollector {
             }
             let engine = if gpu_bytes.is_some() {
                 engine_tag(&name)
-                    .or_else(|| raw_cmd.split('\0').take(3).find_map(engine_tag))
+                    .or_else(|| {
+                        raw_cmd
+                            .split('\0')
+                            .take(3)
+                            .find_map(|arg| arg.rsplit('/').next().and_then(engine_tag))
+                    })
                     .map(str::to_owned)
             } else {
                 None
@@ -399,6 +404,41 @@ mod tests {
             ("dynamo vllm", "dynamo"),
         ] {
             assert_eq!(engine_tag(command), Some(kind), "{command}");
+        }
+    }
+
+    #[test]
+    fn process_engine_tags_ignore_argv_parent_directories() {
+        let cfg = Config::default();
+        let mut host = Fake::default();
+        host.files.insert(
+            "/proc/42/stat".into(),
+            stat(777, 50).replace("a (nested) name)", "python"),
+        );
+        host.files
+            .insert("/proc/42/status".into(), "Uid: 1000\n".into());
+        let mut gpu = GpuAlloc::default();
+        gpu.per_pid.insert(42, Some(8192));
+        for (argv, kind) in [
+            (
+                "/opt/dynamo/venv/bin/python\0-m\0vllm.entrypoints.openai.api_server\0",
+                "vllm",
+            ),
+            ("/srv/lemonade/llama-server\0--port=8080\0", "llamacpp"),
+            ("lemonade-server\0--port=13305\0", "lemonade"),
+            ("/usr/bin/dynamo-run\0--port=8000\0", "dynamo"),
+        ] {
+            host.files.insert("/proc/42/cmdline".into(), argv.into());
+            let (rows, _) = ProcCollector::new().sample(
+                &host,
+                &Ctx {
+                    now_unix_ms: 0,
+                    dt_secs: None,
+                    cfg: &cfg,
+                },
+                &gpu,
+            );
+            assert_eq!(rows[0].engine.as_deref(), Some(kind), "{argv:?}");
         }
     }
 

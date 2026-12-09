@@ -392,9 +392,11 @@ GPU processes' `/proc/{pid}/fd` (or another process in the same container) to
 Docker bindings with IP `""`, `0.0.0.0`, `::`, `127.0.0.1`, or
 `::ffff:127.0.0.1` are probed through `127.0.0.1`. A Docker port published on
 another specific IP is probed **at that IP only if the same IP:port is a LISTEN
-socket on this host**. Traffic **never leaves this machine**. A loopback mapping
-wins when both kinds of binding publish the same port. Specific-IP discovery
-needs Docker's userland-proxy listener; it cannot find such a publish with
+socket on this host and the port's owner came from that binding's container**.
+If a wildcard/loopback socket already supplies the owner, probe `127.0.0.1`
+instead. Traffic **never leaves this machine**. A loopback mapping wins when
+both kinds of binding publish the same port. Specific-IP discovery needs Docker's
+userland-proxy listener; it cannot find such a publish with
 `userland-proxy=false`. Fixtures and recordings key HTTP bodies by port, not IP.
 
 Default ports, in configuration order: **8000, 11434, 8080, 30000, 8188, 1234,
@@ -412,11 +414,20 @@ to full identification unless the error is terminal. Full identification tries:
 
 1. `/v1/models`, retaining the first `data[0].id` and `data[0].owned_by`.
    HTTP 401/404 and malformed bodies do not themselves identify an engine.
+   Connection refusal or interruption aborts this step's probe; a timeout or
+   WouldBlock does not: continue identification without an ID/ownership marker.
+   A `/v1/models` timeout alone never hides an otherwise detected engine or
+   triggers port backoff.
 2. If `owned_by` is `tensorrt_llm`, scrape `/prometheus/metrics` for TRT-LLM.
    Keep a `trtllm` row with the model even without metrics. **Never GET
    `/metrics` on this identified TRT-LLM port:** trtllm-serve's endpoint is a
    JSON iteration-stats queue that drains on read, not a passive Prometheus
    scrape. Missing Prometheus metrics yield `"enable return_perf_metrics"`.
+   If the cached kind is `trtllm` but `/v1/models` supplies no ownership marker,
+   retain that kind only when `/prometheus/metrics` still matches. Otherwise
+   skip both `/v1/metrics` and `/metrics` and continue with the non-metrics
+   checks below: a replacement service can be found, or the old row expires
+   under the three-miss rule.
 3. `/v1/metrics`: any metric in the `nim` table below identifies NIM, including
    older unprefixed metrics and newer backend-prefixed metrics.
 4. `/metrics`: match parsed metric-name prefixes, not comments or arbitrary
@@ -426,11 +437,13 @@ to full identification unless the error is terminal. Full identification tries:
 5. Without recognized metrics, llama.cpp or SGLang's `/v1/models` ownership
    marker still gives a kind and model row. Metrics show `"start with --metrics"`
    for `llamacpp` and `"start with --enable-metrics"` for `sglang`.
-6. LM Studio's ownership marker or `/api/v1/models` `models[]` with a
-   `loaded_instances` array identifies `lmstudio`. Read loaded model IDs from
-   `models[].loaded_instances[].id`. If v1 returns 404, use `/api/v0/models`
-   `data[]` entries with `state == "loaded"` and their `id`. Join loaded IDs
-   with `", "` for `E.model`; no loaded IDs means `null`.
+6. LM Studio's native `/api/v1/models` `models[]` with a `loaded_instances`
+   array identifies `lmstudio`. Read loaded model IDs from
+   `models[].loaded_instances[].id`. If v1 fails non-terminally or returns 200
+   without that schema, use `/api/v0/models` `data[]` entries with
+   `state == "loaded"` and their `id`. Join loaded IDs with `", "` for
+   `E.model`; no loaded IDs means `null`. An OpenAI ownership marker does not
+   identify LM Studio.
 7. Ollama `/api/ps`, identified by a `models` array.
 8. ComfyUI `/system_stats`, identified by a `system` property; `/queue` supplies
    running and waiting workflow counts.
@@ -438,7 +451,8 @@ to full identification unless the error is terminal. Full identification tries:
    `/v1/models` ID gets an `openai` row with that model. A port present only in
    the default/configured list cannot receive this generic fallback.
 
-Connection refusal, timeout/WouldBlock, or interruption aborts identification
+Outside the `/v1/models` exceptions above and the served-model refresh below,
+connection refusal, timeout/WouldBlock, or interruption aborts identification
 for that port; other endpoint errors advance to the next applicable step.
 No inference, generation health check, POST, or model-load endpoint is used.
 **Ollama and LM Studio have no supported passive request/KV/token metrics**:
@@ -449,8 +463,9 @@ gracetop cannot discover the internal Ollama unless its API is published.
 Triton is not supported.
 
 Defaults: probes every 5000 ms, per HTTP request timeout 200 ms, total HTTP
-probe-loop budget 400 ms. A timed-out port backs off for 60 seconds; refused
-ports are retried next period. Docker discovery is separate from that HTTP loop
+probe-loop budget 400 ms. A timed-out port backs off for 60 seconds (except
+`/v1/models` timeouts); refused ports are retried next period.
+Docker discovery is separate from that HTTP loop
 and can have its own one-second socket deadline. Engines are cached between
 probes; exhausting the loop budget can retain old, unprobed results for fewer
 than three probe periods. Three consecutive unprobed periods expire a cached
@@ -487,11 +502,13 @@ fields use `"not supported"`; unknown is never replaced with zero.
 The served ID or shortened fallback is cached per port and metrics label while
 the engine remains cached. Initial identification seeds that cache from the
 already-read `/v1/models` response rather than fetching it twice. A changed
-metrics label triggers another `/v1/models` lookup; an unchanged label on a
-known metrics kind does not. Failed/malformed/empty refresh responses keep the
-label fallback; timed-out or budget-interrupted refreshes retry next probe.
-A served-model refresh failure does not put an otherwise detected engine into
-the port's timeout backoff.
+metrics label triggers another `/v1/models` lookup; an unchanged nonempty label
+on a known metrics kind does not. Exporters without a `model_name` label
+(such as mistral.rs, Dynamo and Lemonade) refresh `/v1/models` on every probe
+of the port; failed refreshes retain the previous model. For labelled exporters,
+failed/malformed/empty refresh responses keep the label fallback; timed-out or
+budget-interrupted refreshes retry next probe. A served-model refresh failure
+does not put an otherwise detected engine into the port's timeout backoff.
 
 Generic engine rows allocate space in this priority order: `kind:port`,
 `run`/`wait`, KV, `[container]`, model, then generation `tok/s` graph and rate.
@@ -549,7 +566,7 @@ In this table `P` means `processes[]`.
 | `SESS PEAK` after `RSS` | `P.peak_rss_bytes` | Maximum sampled RSS for the same (PID,start_ticks) in this collector session | Plain number; zero fallbacks can occur as above. Shown when width permits, not JSON-only. Not kernel lifetime VmHWM. |
 | `SESS PEAK` after `GPU` | `P.peak_gpu_bytes` | Maximum known sampled GPU size for same identity; retains previous known peak through unknown sizes | `null` until known. Shown when width permits. In-memory only, not lifetime maximum. |
 | Container ID/name in `NAME` | `P.container.id`, `P.container.name` | `/proc/{pid}/cgroup` 64-hex ID after docker-, /docker/, cri-containerd-, or /libpod-; ID displayed as first 12 chars. Name = Docker socket `/containers/json` matching `Id`, first `Names` entry without leading slash | Whole container `null` if no ID; name `null` on missing/malformed/inaccessible Docker response; ID remains. |
-| Engine suffix | `P.engine` | Case-insensitive name / first three cmdline elements for NVML-associated processes, or container name for any process: vllm, ollama, llama-server/llama.cpp/llama_cpp, sglang, trtllm/tensorrt_llm/tensorrt-llm, comfyui | `null` without match. Name heuristic, not evidence the endpoint is serving. |
+| Engine suffix | `P.engine` | Case-insensitive comm name / basenames (text after the last `/`) of the first three NUL-separated cmdline elements for NVML-associated processes, or container name for any process. Tags: lmstudio (lmstudio/llmster/lm-studio), mistralrs (mistralrs/mistral.rs), lemonade, dynamo, vllm, ollama, llamacpp (llama-server/llama.cpp/llama_cpp), sglang, trtllm (trtllm/tensorrt_llm/tensorrt-llm), comfyui | `null` without match. Executable/module-name heuristic, not evidence the endpoint is serving; parent-directory names do not classify a process. |
 | `HINT` | `P.hints[]` | `loading copy?` when the double-copy rule matches | Empty if rule does not match/measurements unknown. Not proof the copy is unnecessary. |
 
 The TUI's NAME base uses the first space-delimited token of `P.cmd` (argv0)
