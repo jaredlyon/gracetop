@@ -323,6 +323,26 @@ impl EngineCollector {
                         procs
                             .iter()
                             .filter(|p| p.engine.as_deref() == Some(engine.kind.as_str()))
+                            .filter(|p| {
+                                !owners.iter().any(|(&other_port, (owner, _))| {
+                                    other_port != port && owner.pid == p.pid
+                                })
+                            })
+                            .filter(|p| {
+                                !p.container.as_ref().is_some_and(|container| {
+                                    self.docker_ports
+                                        .iter()
+                                        .map(|(&port, (id, _))| (port, id.as_str()))
+                                        .chain(self.sticky.iter().filter_map(|(&port, sticky)| {
+                                            sticky.container.as_deref().map(|id| (port, id))
+                                        }))
+                                        .any(|(other_port, id)| {
+                                            other_port != port
+                                                && (id.starts_with(&container.id)
+                                                    || container.id.starts_with(id))
+                                        })
+                                })
+                            })
                             .max_by_key(|p| {
                                 (
                                     p.gpu_bytes.as_ref().and_then(Val::get),
@@ -2708,6 +2728,79 @@ mod tests {
         let engines = EngineCollector::new().sample(&host, &ctx, &procs[1..2]);
         assert_eq!(engines[0].pid, None);
         assert_eq!(engines[0].container, None);
+    }
+
+    #[test]
+    fn native_ollama_does_not_borrow_another_ports_owner_or_container() {
+        let cfg = Config::default();
+        for docker in [false, true] {
+            let mut host = Fake::default();
+            let native = "0: 0A0200C0:2CAA 00000000:0000 0A 0:0 00:0 0 1000 0 555";
+            let published = "1: 0A0200C0:4802 00000000:0000 0A 0:0 00:0 0 1000 0 556";
+            host.files
+                .insert("/proc/net/tcp".into(), format!("{native}\n{published}"));
+            let mut gpu = process(42, Some(100), docker.then_some("abcdef123456"));
+            gpu.engine = Some("ollama".into());
+            if docker {
+                gpu.container.as_mut().unwrap().name = Some("container-ollama".into());
+                host.docker = Some(
+                    r#"[{"Id":"abcdef1234567890","Ports":[{"Type":"tcp","IP":"192.0.2.10","PublicPort":18434}]}]"#.into(),
+                );
+            } else {
+                host.links
+                    .insert("/proc/42/fd/7".into(), "socket:[556]".into());
+                host.files.insert(
+                    "/proc/net/tcp".into(),
+                    format!("{native}\n1: 0100007F:4802 00000000:0000 0A 0:0 00:0 0 1000 0 556"),
+                );
+            }
+            let mut api = process(43, None, Some("abcdef1234567890"));
+            api.engine = Some("ollama".into());
+            for port in [11434, 18434] {
+                host.bodies
+                    .insert((port, "/api/ps".into()), r#"{"models":[]}"#.into());
+            }
+            let mut collector = EngineCollector::new();
+            let procs = if docker {
+                vec![gpu, api.clone()]
+            } else {
+                vec![gpu]
+            };
+            let rows = collector.sample(
+                &host,
+                &Ctx {
+                    now_unix_ms: 0,
+                    dt_secs: None,
+                    cfg: &cfg,
+                },
+                &procs,
+            );
+            let native_row = rows.iter().find(|row| row.port == 11434).unwrap();
+            assert_eq!(native_row.pid, None);
+            assert_eq!(native_row.container, None);
+            let container_row = rows.iter().find(|row| row.port == 18434).unwrap();
+            assert_eq!(container_row.pid, Some(42));
+            assert_eq!(
+                container_row.container.as_deref(),
+                docker.then_some("container-ollama")
+            );
+            if docker {
+                // Only sticky attribution remains after the specific listener disappears.
+                host.files.insert("/proc/net/tcp".into(), native.into());
+                let rows = collector.sample(
+                    &host,
+                    &Ctx {
+                        now_unix_ms: 5000,
+                        dt_secs: None,
+                        cfg: &cfg,
+                    },
+                    &[api],
+                );
+                let native_row = rows.iter().find(|row| row.port == 11434).unwrap();
+                assert_eq!(native_row.pid, None);
+                assert_eq!(native_row.container, None);
+            }
+        }
     }
 
     #[test]
