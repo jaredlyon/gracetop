@@ -884,14 +884,15 @@ fn display_model_id(id: &str) -> String {
         .iter()
         .any(|prefix| id.starts_with(prefix))
     {
-        let mut model = shorten_model(id);
-        if model
-            .get(model.len().saturating_sub(5)..)
+        let file = id.rsplit('/').next().unwrap_or(id);
+        if file
+            .get(file.len().saturating_sub(5)..)
             .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".gguf"))
         {
-            model.truncate(model.len() - 5);
+            sanitize(&file[..file.len() - 5])
+        } else {
+            shorten_model(id)
         }
-        model
     } else {
         sanitize(id)
     }
@@ -1572,6 +1573,10 @@ mod tests {
             (
                 "/root/.cache/huggingface/hub/models--Qwen--Qwen3-0.6B/snapshots/abc",
                 "Qwen/Qwen3-0.6B",
+            ),
+            (
+                "/root/.cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B-Instruct-GGUF/snapshots/abc/qwen2.5-0.5b-instruct-q8_0.gguf",
+                "qwen2.5-0.5b-instruct-q8_0",
             ),
             ("Qwen/Qwen3-0.6B", "Qwen/Qwen3-0.6B"),
             ("./m.GGUF", "m"),

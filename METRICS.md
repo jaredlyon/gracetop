@@ -542,8 +542,10 @@ Mixed reasons or either excluded reason keep the normal row. Text is clipped
 to the row width; JSON unavailable fields and schema are unchanged.
 
 Model IDs from every `/v1/models` read and LM Studio's loaded IDs use
-`display_model_id`: IDs starting with `/`, `./`, `../`, or `~/` pass through
-`shorten_model`, then lose one trailing `.gguf` (ASCII case-insensitive).
+`display_model_id`: for IDs starting with `/`, `./`, `../`, or `~/`, a last
+component ending in `.gguf` (ASCII case-insensitive) shows as that file name
+without `.gguf`, keeping the quantization in view; other path-like IDs pass through
+`shorten_model`.
 `shorten_model` turns an HF cache path segment `models--org--name` into
 `org/name` (preserving later `--`); otherwise it takes the last nonempty path
 component, with sanitization. Other IDs are sanitized but otherwise unchanged:
