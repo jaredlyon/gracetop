@@ -6,6 +6,41 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Engine kinds for LM Studio, NVIDIA NIM, Dynamo, mistral.rs, Lemonade and
+  GPU-owned generic OpenAI-compatible servers
+  ([#10](https://github.com/jaredlyon/gracetop/pull/10)).
+- llama.cpp, SGLang and TRT-LLM identification without enabled metrics, plus
+  default ports 1234, 8355, 8123, 9931 and 13305
+  ([#10](https://github.com/jaredlyon/gracetop/pull/10)).
+- Discovery of Docker ports published on a specific local IP
+  ([#10](https://github.com/jaredlyon/gracetop/pull/10)).
+- Discovery of native specific-IP listeners on default and configured ports.
+
+### Changed
+
+- TRT-LLM probing uses `/prometheus/metrics`, including
+  `trtllm_kv_cache_utilization`, never its draining `/metrics` endpoint
+  ([#10](https://github.com/jaredlyon/gracetop/pull/10)).
+- Prometheus identification matches metric-name prefixes; known engine kinds
+  reuse their appropriate metrics endpoint
+  ([#10](https://github.com/jaredlyon/gracetop/pull/10)).
+- Engine rows with one shared metrics-enablement reason show
+  `metrics off: <reason>` instead of unavailable statistics.
+- Path-like served model IDs show a shortened name without a trailing `.gguf`
+  (case-insensitive); ordinary Hugging Face IDs stay intact. `/v1/models`
+  prefers the first non-`default` ID whose status is absent or `loaded`, falling
+  back to the first nonempty ID.
+- Engines identified on GPU-owned non-default/non-configured ports remain
+  probed while the same container or process lives, unless the connection is
+  refused.
+
+### Fixed
+
+- Engines published on a specific local IP, including the Qwen4 Docker case,
+  were invisible ([#10](https://github.com/jaredlyon/gracetop/pull/10)).
+
 ## [0.1.0] - 2026-12-08
 
 ### Added

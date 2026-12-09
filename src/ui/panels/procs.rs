@@ -85,6 +85,42 @@ pub fn engines(f: &mut Frame, area: Rect, e: &[Engine], h: &History, t: &Theme) 
             continue;
         }
         let mut x = row.x + prefix_width as u16;
+        if let (
+            Val::Unavailable(reason),
+            Val::Unavailable(waiting),
+            Val::Unavailable(kv),
+            Val::Unavailable(prompt),
+            Val::Unavailable(generation),
+        ) = (
+            &engine.running,
+            &engine.waiting,
+            &engine.kv_cache_pct,
+            &engine.prompt_tokens_per_s,
+            &engine.gen_tokens_per_s,
+        ) && reason == waiting
+            && reason == kv
+            && reason == prompt
+            && reason == generation
+            && !matches!(reason.as_str(), "not supported" | "warming up")
+        {
+            let mut text = String::new();
+            if !legacy && let Some(model) = &engine.model {
+                text.push(' ');
+                text.push_str(model);
+            }
+            text.push_str("  metrics off: ");
+            text.push_str(reason);
+            if let Some(container) = &engine.container {
+                text.push_str(" [");
+                text.push_str(container);
+                text.push(']');
+            }
+            f.render_widget(
+                Paragraph::new(text).style(t.main()),
+                Rect::new(x, row.y, row.right() - x, 1),
+            );
+            continue;
+        }
         let run = format!(
             "  run {} wait {}",
             integer(&engine.running),
@@ -1069,6 +1105,105 @@ mod tests {
         assert!(row(buf, 2).contains("ollama:11434 idle"));
         assert!(row(buf, 3).contains("ollama:11435 loaded: qwen 1.0 GiB"));
         assert_eq!(engines_height(&[]), 0);
+    }
+
+    #[test]
+    fn engine_shared_metrics_reason_replaces_stats_and_clips_to_row() {
+        let mut e = engine("llamacpp");
+        e.running = Val::na("start with --metrics");
+        e.waiting = Val::na("start with --metrics");
+        e.kv_cache_pct = Val::na("start with --metrics");
+        e.prompt_tokens_per_s = Val::na("start with --metrics");
+        e.gen_tokens_per_s = Val::na("start with --metrics");
+        let expected = "llamacpp:8000 test-model  metrics off: start with --metrics [inference]";
+        for width in [180, 48, 26] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 3)).unwrap();
+            terminal
+                .draw(|f| {
+                    engines(
+                        f,
+                        f.area(),
+                        std::slice::from_ref(&e),
+                        &History::default(),
+                        &Theme::off(),
+                    )
+                })
+                .unwrap();
+            let rendered: String = (1..width - 1)
+                .map(|x| terminal.backend().buffer()[(x, 1)].symbol())
+                .collect();
+            assert_eq!(
+                rendered.trim_end(),
+                &expected[..expected.len().min(usize::from(width - 2))]
+            );
+            assert!(!rendered.contains("run"));
+            assert!(!rendered.contains("KV"));
+            assert!(!rendered.contains("tok/s"));
+            assert_eq!(terminal.backend().buffer()[(width - 1, 1)].symbol(), "│");
+        }
+    }
+
+    #[test]
+    fn engine_unsupported_or_warming_metrics_keep_stats() {
+        for reason in ["not supported", "warming up"] {
+            let mut e = engine("llamacpp");
+            e.running = Val::na(reason);
+            e.waiting = Val::na(reason);
+            e.kv_cache_pct = Val::na(reason);
+            e.prompt_tokens_per_s = Val::na(reason);
+            e.gen_tokens_per_s = Val::na(reason);
+            let mut terminal = Terminal::new(TestBackend::new(180, 3)).unwrap();
+            terminal
+                .draw(|f| {
+                    engines(
+                        f,
+                        f.area(),
+                        std::slice::from_ref(&e),
+                        &History::default(),
+                        &Theme::off(),
+                    )
+                })
+                .unwrap();
+            let rendered = row(terminal.backend().buffer(), 1);
+            assert!(rendered.contains("KV n/a  run n/a wait n/a"), "{rendered}");
+            assert!(rendered.contains("n/a tok/s"), "{rendered}");
+            assert!(!rendered.contains("metrics off:"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn engine_mixed_metrics_reasons_keep_stats() {
+        for changed in 0..5 {
+            let mut e = engine("llamacpp");
+            e.running = Val::na("start with --metrics");
+            e.waiting = Val::na("start with --metrics");
+            e.kv_cache_pct = Val::na("start with --metrics");
+            e.prompt_tokens_per_s = Val::na("start with --metrics");
+            e.gen_tokens_per_s = Val::na("start with --metrics");
+            match changed {
+                0 => e.running = Val::na("not supported"),
+                1 => e.waiting = Val::na("not supported"),
+                2 => e.kv_cache_pct = Val::na("not supported"),
+                3 => e.prompt_tokens_per_s = Val::na("not supported"),
+                _ => e.gen_tokens_per_s = Val::na("not supported"),
+            }
+            let mut terminal = Terminal::new(TestBackend::new(180, 3)).unwrap();
+            terminal
+                .draw(|f| {
+                    engines(
+                        f,
+                        f.area(),
+                        std::slice::from_ref(&e),
+                        &History::default(),
+                        &Theme::off(),
+                    )
+                })
+                .unwrap();
+            let rendered = row(terminal.backend().buffer(), 1);
+            assert!(rendered.contains("KV n/a  run n/a wait n/a"), "{rendered}");
+            assert!(rendered.contains("n/a tok/s"), "{rendered}");
+            assert!(!rendered.contains("metrics off:"), "{rendered}");
+        }
     }
 
     #[test]
