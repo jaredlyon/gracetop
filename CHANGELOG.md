@@ -6,6 +6,8 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-09
+
 ### Added
 
 - Engine kinds for LM Studio, NVIDIA NIM, Dynamo, mistral.rs, Lemonade and
@@ -16,7 +18,8 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([#10](https://github.com/jaredlyon/gracetop/pull/10)).
 - Discovery of Docker ports published on a specific local IP
   ([#10](https://github.com/jaredlyon/gracetop/pull/10)).
-- Discovery of native specific-IP listeners on default and configured ports.
+- Discovery of native specific-IP listeners on default and configured ports
+  ([#11](https://github.com/jaredlyon/gracetop/pull/11)).
 
 ### Changed
 
@@ -27,19 +30,24 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reuse their appropriate metrics endpoint
   ([#10](https://github.com/jaredlyon/gracetop/pull/10)).
 - Engine rows with one shared metrics-enablement reason show
-  `metrics off: <reason>` instead of unavailable statistics.
-- Path-like served model IDs show a shortened name without a trailing `.gguf`
-  (case-insensitive); ordinary Hugging Face IDs stay intact. `/v1/models`
-  prefers the first non-`default` ID whose status is absent or `loaded`, falling
-  back to the first nonempty ID.
+  `metrics off: <reason>` instead of unavailable statistics
+  ([#11](https://github.com/jaredlyon/gracetop/pull/11)).
+- Path-like served model IDs ending in `.gguf` show the file name without
+  `.gguf`; other path-like IDs are shortened; ordinary Hugging Face IDs stay
+  intact. `/v1/models` prefers the first non-`default` ID whose status is
+  absent or `loaded`, falling back to the first nonempty ID
+  ([#11](https://github.com/jaredlyon/gracetop/pull/11)).
 - Engines identified on GPU-owned non-default/non-configured ports remain
   probed while the same container or process lives, unless the connection is
-  refused.
+  refused ([#11](https://github.com/jaredlyon/gracetop/pull/11)).
 
 ### Fixed
 
 - Engines published on a specific local IP, including the Qwen4 Docker case,
   were invisible ([#10](https://github.com/jaredlyon/gracetop/pull/10)).
+- An engine row without its own GPU owner no longer borrows the PID and
+  container of a process serving another port
+  ([#11](https://github.com/jaredlyon/gracetop/pull/11)).
 
 ## [0.1.0] - 2026-12-08
 
@@ -115,5 +123,6 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Restored the terminal before exiting on SIGTERM or SIGINT in TUI mode. A second delivery of the same signal, or SIGHUP, terminates immediately without terminal cleanup.
 - Included Debian copyright metadata and the complete Gruvbox MIT/X11 license.
 
-[Unreleased]: https://github.com/jaredlyon/gracetop/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/jaredlyon/gracetop/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/jaredlyon/gracetop/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jaredlyon/gracetop/releases/tag/v0.1.0
