@@ -346,7 +346,13 @@ mod tests {
         fn statvfs(&self, _: &str) -> io::Result<FsStat> {
             missing()
         }
-        fn http_get(&self, _: u16, _: &str, _: Duration) -> io::Result<String> {
+        fn http_get(
+            &self,
+            _: std::net::IpAddr,
+            _: u16,
+            _: &str,
+            _: Duration,
+        ) -> io::Result<String> {
             missing()
         }
         fn docker_get(&self, _: &str) -> io::Result<String> {
@@ -443,7 +449,13 @@ mod tests {
         fn statvfs(&self, _: &str) -> io::Result<FsStat> {
             missing()
         }
-        fn http_get(&self, _: u16, _: &str, _: Duration) -> io::Result<String> {
+        fn http_get(
+            &self,
+            _: std::net::IpAddr,
+            _: u16,
+            _: &str,
+            _: Duration,
+        ) -> io::Result<String> {
             missing()
         }
         fn docker_get(&self, _: &str) -> io::Result<String> {

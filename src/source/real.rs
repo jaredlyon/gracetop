@@ -1,7 +1,7 @@
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
@@ -64,13 +64,13 @@ impl Host for RealHost {
         })
     }
 
-    fn http_get(&self, port: u16, path: &str, timeout: Duration) -> io::Result<String> {
+    fn http_get(&self, ip: IpAddr, port: u16, path: &str, timeout: Duration) -> io::Result<String> {
         let deadline = Instant::now() + timeout;
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let address = SocketAddr::from((ip, port));
         let stream = TcpStream::connect_timeout(&address, remaining(deadline)?)?;
         http_exchange(
             TimedStream { stream, deadline },
-            &format!("127.0.0.1:{port}"),
+            &address.to_string(),
             path,
             deadline,
         )

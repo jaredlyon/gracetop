@@ -283,6 +283,10 @@ fn container_id(text: &str) -> Option<String> {
 fn engine_tag(text: &str) -> Option<&'static str> {
     let text = text.to_ascii_lowercase();
     [
+        (&["lmstudio", "llmster", "lm-studio"][..], "lmstudio"),
+        (&["mistralrs", "mistral.rs"][..], "mistralrs"),
+        (&["lemonade"][..], "lemonade"),
+        (&["dynamo"][..], "dynamo"),
         (&["vllm"][..], "vllm"),
         (&["ollama"][..], "ollama"),
         (&["llama-server", "llama.cpp", "llama_cpp"][..], "llamacpp"),
@@ -330,7 +334,13 @@ mod tests {
         fn statvfs(&self, _: &str) -> io::Result<FsStat> {
             Err(io::ErrorKind::NotFound.into())
         }
-        fn http_get(&self, _: u16, _: &str, _: Duration) -> io::Result<String> {
+        fn http_get(
+            &self,
+            _: std::net::IpAddr,
+            _: u16,
+            _: &str,
+            _: Duration,
+        ) -> io::Result<String> {
             Err(io::ErrorKind::NotFound.into())
         }
         fn docker_get(&self, _: &str) -> io::Result<String> {
@@ -375,6 +385,21 @@ mod tests {
         }
         assert_eq!(container_id("0::/docker/not-an-id"), None);
         assert!(parse_stat("bad stat").is_none());
+    }
+
+    #[test]
+    fn wrapper_engine_tags_take_precedence_over_backends() {
+        for (command, kind) in [
+            ("LMStudio llama-server", "lmstudio"),
+            ("llmster llama.cpp", "lmstudio"),
+            ("lm-studio llama_cpp", "lmstudio"),
+            ("mistralrs", "mistralrs"),
+            ("mistral.rs", "mistralrs"),
+            ("lemonade llama-server", "lemonade"),
+            ("dynamo vllm", "dynamo"),
+        ] {
+            assert_eq!(engine_tag(command), Some(kind), "{command}");
+        }
     }
 
     #[test]

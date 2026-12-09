@@ -73,6 +73,15 @@ the online core count. Use `--proc-per-core` or `proc_per_core = true` in config
 for top-style per-core percentages (one busy core = 100%). JSON
 `processes[].cpu_pct` always stays per-core, regardless of that display setting.
 
+The engines panel recognizes vLLM (`vllm`), SGLang (`sglang`), llama.cpp
+(`llamacpp`), TensorRT-LLM (`trtllm`), Ollama (`ollama`), ComfyUI (`comfyui`),
+LM Studio (`lmstudio`), NVIDIA NIM (`nim`), Dynamo (`dynamo`), mistral.rs
+(`mistralrs`), and Lemonade (`lemonade`). A GPU-owned OpenAI-compatible port can
+also show a generic `openai` row. Ollama shows resident models and LM Studio
+shows loaded model IDs, not request/KV/token metrics. See
+[Engines in METRICS.md](METRICS.md#engines) for detection, enablement hints,
+default ports, and unsupported fields.
+
 ## Install
 
 Distribution channels below start **from v0.1.0**; they are not a claim that a release
@@ -267,9 +276,11 @@ See [METRICS.md](METRICS.md) for every field's source, formula, unavailable reas
 - PSI is reported in the kernel's percent units, and vLLM KV fractions are
   converted to percent. Free swap is never added to memory headroom.
 - Root-only SMART signals say “needs root”. Access is never elevated.
-- No telemetry, update checks, remote peer polling or tuning. Only loopback HTTP
-  GETs and Docker-socket GETs are used for engine discovery. No system settings
-  or devices are changed. Only `--record` writes files, inside its output directory.
+- No telemetry, update checks, remote peer polling or tuning. Only HTTP GETs to
+  loopback, or to an address this machine itself listens on, plus Docker-socket
+  GETs are used for engine discovery. Specific-IP Docker bindings require a
+  matching local LISTEN socket; traffic never leaves this machine. No system
+  settings or devices are changed. Only `--record` writes files, inside its output directory.
 
 ## Packaging
 
