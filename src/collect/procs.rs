@@ -12,12 +12,22 @@ pub struct ProcCollector {
     users_at: Option<u64>,
     docker_names: BTreeMap<String, String>,
     docker_after: u64,
+    /// Sum of tick intervals; unlike `now_unix_ms` it never jumps with the wall clock.
+    elapsed_ms: u64,
 }
+
+/// Host anon memory must rise this much above its last mark to count as growing...
+const ANON_GROWTH_BYTES: u64 = 64 << 20;
+/// ...and the "loading copy?" hint lasts this long after the last growth.
+const ANON_GROWTH_WINDOW_MS: u64 = 60_000;
 
 struct ProcState {
     ticks: Option<u64>,
     rss: u64,
     gpu: Option<u64>,
+    /// Anon bytes at the last growth mark (lowered when anon shrinks).
+    anon_mark: u64,
+    anon_grew_ms: Option<u64>,
 }
 
 struct Stat {
@@ -37,6 +47,9 @@ impl ProcCollector {
         ctx: &Ctx,
         gpu: &GpuAlloc,
     ) -> (Vec<Process>, Vec<Alert>) {
+        self.elapsed_ms = self
+            .elapsed_ms
+            .saturating_add(ctx.dt_secs.map_or(0, |dt| (dt * 1000.0).round() as u64));
         if self
             .users_at
             .is_none_or(|at| ctx.now_unix_ms.saturating_sub(at) >= 60_000)
@@ -142,20 +155,34 @@ impl ProcCollector {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (a, b) => a.or(b),
             };
+            // First sight has no history, so it never counts as growth.
+            let (anon_mark, anon_grew_ms) = match prev {
+                Some(p) if anon_bytes >= p.anon_mark.saturating_add(ANON_GROWTH_BYTES) => {
+                    (anon_bytes, Some(self.elapsed_ms))
+                }
+                Some(p) => (p.anon_mark.min(anon_bytes), p.anon_grew_ms),
+                None => (anon_bytes, None),
+            };
             next.insert(
                 key,
                 ProcState {
                     ticks,
                     rss: peak_rss_bytes,
                     gpu: peak_gpu_bytes,
+                    anon_mark,
+                    anon_grew_ms,
                 },
             );
+            let growing = anon_grew_ms
+                .is_some_and(|at| self.elapsed_ms.saturating_sub(at) < ANON_GROWTH_WINDOW_MS);
             let mut hints = Vec::new();
-            if known_gpu.is_some_and(|size| {
-                size > 0
-                    && anon_bytes as f64 > ctx.cfg.double_copy_frac * size as f64
-                    && anon_bytes > ctx.cfg.double_copy_min_bytes
-            }) {
+            if growing
+                && known_gpu.is_some_and(|size| {
+                    size > 0
+                        && anon_bytes as f64 > ctx.cfg.double_copy_frac * size as f64
+                        && anon_bytes > ctx.cfg.double_copy_min_bytes
+                })
+            {
                 hints.push("loading copy?".into());
                 alerts.push(Alert {
                     level: Level::Warn,
@@ -298,6 +325,7 @@ fn engine_tag(text: &str) -> Option<&'static str> {
         (&["sglang"][..], "sglang"),
         (&["trtllm", "tensorrt_llm", "tensorrt-llm"][..], "trtllm"),
         (&["comfyui"][..], "comfyui"),
+        (&["basalt"][..], "basalt"),
     ]
     .into_iter()
     .find_map(|(names, kind)| names.iter().any(|name| text.contains(name)).then_some(kind))
@@ -453,14 +481,14 @@ mod tests {
         host.files.insert("/proc/42/stat".into(), stat(777, 50));
         host.files.insert(
             "/proc/42/status".into(),
-            "Uid: 1000 1000\nVmRSS: 3 kB\nRssAnon: 2 kB\n".into(),
+            "Uid: 1000 1000\nVmRSS: 196608 kB\nRssAnon: 153600 kB\n".into(),
         );
         host.files.insert(
             "/etc/passwd".into(),
             "tester:x:1000:1000::/:/bin/sh\n".into(),
         );
         let mut gpu = GpuAlloc::default();
-        gpu.per_pid.insert(42, Some(8192));
+        gpu.per_pid.insert(42, Some(512 << 20));
         gpu.per_pid.insert(99, None);
         let mut collector = ProcCollector::new();
         let (first, alerts) = collector.sample(
@@ -472,13 +500,15 @@ mod tests {
             },
             &gpu,
         );
-        assert!(alerts.is_empty()); // Equal to 25% is not greater than 25%.
-        assert_eq!(first[0].footprint_bytes, 11264);
+        // 150 MiB is over 25% of 512 MiB, but a first sighting is not growth.
+        assert!(alerts.is_empty());
+        assert!(first[0].hints.is_empty());
+        assert_eq!(first[0].footprint_bytes, 704 << 20);
         assert_eq!(first[0].user, "tester");
         assert_eq!(first[1].name, "(not visible)");
         host.files.insert(
             "/proc/42/status".into(),
-            "Uid: 1000\nVmRSS: 4 kB\nRssAnon: 3 kB\n".into(),
+            "Uid: 1000\nVmRSS: 262144 kB\nRssAnon: 219136 kB\n".into(),
         );
         host.files.insert("/proc/42/stat".into(), stat(777, 150));
         let (second, alerts) = collector.sample(
@@ -491,9 +521,32 @@ mod tests {
             &gpu,
         );
         assert_eq!(second[0].cpu_pct, Val::Ok(100.0));
-        assert_eq!(second[0].hints, ["loading copy?"]);
+        assert_eq!(second[0].hints, ["loading copy?"]); // Grew 64 MiB: 150 → 214 MiB.
         assert_eq!(alerts.len(), 1);
-        assert_eq!(second[0].peak_rss_bytes, 4096);
+        assert_eq!(second[0].peak_rss_bytes, 256 << 20);
+        // The window follows tick intervals, not wall-clock steps (here the wall clock goes back).
+        let (steady, alerts) = collector.sample(
+            &host,
+            &Ctx {
+                now_unix_ms: 0,
+                dt_secs: Some(59.999),
+                cfg: &cfg,
+            },
+            &gpu,
+        );
+        assert_eq!(steady[0].hints, ["loading copy?"]);
+        assert_eq!(alerts.len(), 1);
+        let (steady, alerts) = collector.sample(
+            &host,
+            &Ctx {
+                now_unix_ms: 0,
+                dt_secs: Some(0.001),
+                cfg: &cfg,
+            },
+            &gpu,
+        );
+        assert!(steady[0].hints.is_empty()); // 60 s without growth.
+        assert!(alerts.is_empty());
         host.files.insert("/proc/42/stat".into(), stat(888, 1));
         host.files.insert(
             "/proc/42/status".into(),
@@ -502,7 +555,7 @@ mod tests {
         let (third, _) = collector.sample(
             &host,
             &Ctx {
-                now_unix_ms: 2000,
+                now_unix_ms: 62_000,
                 dt_secs: Some(1.0),
                 cfg: &cfg,
             },

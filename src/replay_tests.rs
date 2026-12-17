@@ -224,10 +224,10 @@ fn recorded_gpu_workers_lead_processes_without_false_loading_copy_hints() {
                         && process.anon_bytes as f64 > cfg.double_copy_frac * gpu as f64
                         && process.anon_bytes > cfg.double_copy_min_bytes
                 });
-            assert_eq!(
-                process.hints.iter().any(|hint| hint == "loading copy?"),
-                loading_copy,
-                "{fixture}: pid {} has inconsistent double-copy hint",
+            // The hint also needs recent anon growth, so it is a subset of the size rule.
+            assert!(
+                loading_copy || !process.hints.iter().any(|hint| hint == "loading copy?"),
+                "{fixture}: pid {} has a double-copy hint without the size rule",
                 process.pid
             );
         }
@@ -422,4 +422,33 @@ fn recorded_head_renders_memory_and_engine_at_dashboard_sizes() {
             "{width}x{height}: memory legend {legend}"
         );
     }
+}
+
+#[test]
+fn recorded_basalt_front_end_is_an_engine_without_a_loading_copy_warning() {
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/boysen-basalt");
+    let (snapshot, _) = replay(Path::new(fixture));
+    let gpu_pid = snapshot
+        .processes
+        .iter()
+        .find(|process| process.engine.as_deref() == Some("basalt"))
+        .expect("tagged Basalt GPU process")
+        .pid;
+    let [engine] = snapshot.engines.as_slice() else {
+        panic!("expected one engine row, got {:?}", snapshot.engines);
+    };
+    assert_eq!(
+        (engine.kind.as_str(), engine.pid),
+        ("basalt", Some(gpu_pid))
+    );
+    assert!(engine.model.is_some());
+    assert!(matches!(engine.running, Val::Ok(_)));
+    assert!(matches!(engine.gen_tokens_per_s, Val::Ok(_)));
+    // Basalt keeps experts in host memory on purpose; that is not a loading copy.
+    assert!(
+        snapshot
+            .alerts
+            .iter()
+            .all(|alert| alert.source != "process")
+    );
 }

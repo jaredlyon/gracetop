@@ -77,7 +77,7 @@ are exact: `>` and `<` are strict; `>=` is inclusive.
 | Memory warning: `memory low: … available` | MemAvailable < fraction × MemTotal | `mem_warn_available_frac = 0.10` |
 | GPU `GPU{i} slowed: … at …% util` | util >= threshold AND an active slowdown bit | `throttle_min_util_pct = 50` percent |
 | GPU warning: `GPU{i} clock low under load: …/… MHz at …% util for …s, no reason reported` | util >= threshold AND SM clock < fraction × max AND no slowdown bit, continuously for threshold seconds | `stuck_min_util_pct = 80`, `stuck_clock_frac = 0.40`, `stuck_secs = 30` |
-| Process warning / `loading copy?` | Known GPU bytes > 0 AND RssAnon > fraction × GPU bytes AND RssAnon > byte threshold | `double_copy_frac = 0.25`, `double_copy_min_bytes = 4294967296` (4 GiB) |
+| Process warning / `loading copy?` | Known GPU bytes > 0 AND RssAnon > fraction × GPU bytes AND RssAnon > byte threshold AND RssAnon grew within the last 60 s of summed tick intervals, not wall-clock time (rose ≥ 64 MiB above its mark; the mark resets at each growth and follows RssAnon down; a first sighting is not growth) | `double_copy_frac = 0.25`, `double_copy_min_bytes = 4294967296` (4 GiB); 64 MiB and 60 s are fixed |
 | Thermal critical | Hottest collected sensor >= lowest critical trip − 5 °C | Fixed; no config key |
 | Thermal warning | Otherwise hottest >= lowest critical trip − 15 °C | Fixed; no config key |
 | SMART warning marker | critical_warning != 0 OR media_errors > 0 OR percentage_used >= 100 | Fixed; display marker, not an `alerts[]` entry |
@@ -387,8 +387,13 @@ overlay also repeats disk temperature and SMART fields documented above.
 Engine discovery uses **HTTP GETs only**, to loopback or an address this machine
 itself listens on. Default and configured ports are supplemented by listening
 sockets linked from GPU processes' `/proc/{pid}/fd` (or another process in the
-same container) to `/proc/net/tcp{,6}` (`0A` state, wildcard or loopback bindings),
-and TCP `PublicPort` mappings in Docker `GET /containers/json` over
+same container, or a non-container process that is the direct parent of a
+non-container GPU process in the same session, `/proc/{pid}/stat` fields 4 and
+6, parent PID > 1) to `/proc/net/tcp{,6}` (`0A` state). A wildcard or loopback
+socket owner probes `127.0.0.1`; a socket on one specific local IP probes that
+IP (the largest GPU owner among specific sockets, with its own address), and a
+loopback socket or any Docker owner on the same port wins. TCP `PublicPort` mappings in
+Docker `GET /containers/json` over
 `/var/run/docker.sock`. Docker bindings with IP `""`, `0.0.0.0`, `::`,
 `127.0.0.1`, or `::ffff:127.0.0.1` use `127.0.0.1`. A Docker port published
 on another specific IP supplies an owner at that IP only if the same IP:port is
@@ -408,8 +413,9 @@ For each port, choose the probe IP in this order:
    listening only on a specific local IP.
 4. `127.0.0.1`.
 
-Only a current owner makes a port GPU-owned; a sticky entry or specific-IP
-listener alone does not qualify for generic `openai` identification.
+Only a current owner makes a port GPU-owned; a sticky entry or a specific-IP
+listener without a GPU-process owner does not qualify for generic `openai`
+identification.
 Traffic **never leaves this machine**. Fixtures and recordings key HTTP bodies
 by port, not IP, and never store probe IPs.
 
@@ -438,10 +444,12 @@ skipped and resumes when the listener returns.
 Known Prometheus kinds use their appropriate endpoint on later probes:
 `trtllm` → `/prometheus/metrics`, `nim` → `/v1/metrics`, and the other Prometheus
 kinds → `/metrics`. An unsuccessful or no-longer-matching scrape falls through
-to full identification unless the error is terminal. Full identification tries:
+to full identification unless the error is terminal. `basalt` is not a
+Prometheus kind and always uses full identification. Full identification tries:
 
 1. `/v1/models`: pick the first `data[]` entry whose `id` is a nonempty string
-   other than `"default"` and whose `status` is absent or equals `"loaded"`.
+   other than `"default"` and whose `status` is absent or equals `"loaded"`
+   (either `"loaded"` or `{"value": "loaded"}`).
    If none qualifies, pick the first entry with a nonempty string `id`.
    Read `owned_by` from the picked card, falling back to `data[0].owned_by`.
    This selection applies everywhere a single model ID is read from
@@ -461,6 +469,12 @@ to full identification unless the error is terminal. Full identification tries:
    skip both `/v1/metrics` and `/metrics` and continue with the non-metrics
    checks below: a replacement service can be found, or the old row expires
    under the three-miss rule.
+   If `owned_by` is `basalt`, or `/v1/models` timed out on a cached `basalt`
+   row whose port is not marked TRT-LLM, GET `/metrics` and parse it as
+   Basalt's JSON status document (see Basalt below). The model is that
+   document's `engine.model`, else the `/v1/models` ID, else the last model.
+   A non-JSON or failed non-terminal response keeps a `basalt` row with the
+   model and `"not supported"` fields.
 3. `/v1/metrics`: any metric in the `nim` table below identifies NIM, including
    older unprefixed metrics and newer backend-prefixed metrics.
 4. `/metrics`: match parsed metric-name prefixes, not comments or arbitrary
@@ -516,14 +530,14 @@ the first parsed `model_name`, not a per-model breakdown.
 
 | Shown name | JSON path | Source / formula / units | Unavailability / limits |
 | --- | --- | --- | --- |
-| Engine kind | `E.kind` | Endpoint identification above: `vllm`, `sglang`, `llamacpp`, `trtllm`, `ollama`, `comfyui`, `lmstudio`, `nim`, `dynamo`, `mistralrs`, `lemonade`, `openai` | Failed discovery → no row. Heuristic, not executable verification. |
+| Engine kind | `E.kind` | Endpoint identification above: `vllm`, `sglang`, `llamacpp`, `trtllm`, `ollama`, `comfyui`, `lmstudio`, `nim`, `dynamo`, `mistralrs`, `lemonade`, `basalt`, `openai` | Failed discovery → no row. Heuristic, not executable verification. |
 | `kind:port` | `E.port` | Probed TCP port number | Always present per row; not a process ID. |
 | Model | `E.model` | Selected `/v1/models` ID as above, normalized as below; Prometheus `model_name` label is the fallback when the model API is refused/unavailable. LM Studio uses its loaded IDs, normalized individually before joining | `null` when neither source supplies a model, and for Ollama/ComfyUI. Multiple labelled models are not separate rows. |
-| `run` / `wait` | `E.running`, `E.waiting` | Sum of each selected running/waiting gauge across label sets; ComfyUI `/queue` lengths `queue_running`, `queue_pending` | Missing gauge/invalid queue → `"not supported"`; Ollama, LM Studio and generic `openai` unsupported. See enablement reasons below. |
+| `run` / `wait` | `E.running`, `E.waiting` | Sum of each selected running/waiting gauge across label sets; ComfyUI `/queue` lengths `queue_running`, `queue_pending`; Basalt `live.slots.active`, `live.queued` | Missing gauge/invalid queue → `"not supported"`; Ollama, LM Studio and generic `openai` unsupported. See enablement reasons below. |
 | `KV …%` | `E.kv_cache_pct` | Selected fraction gauge maximum ×100; mistral.rs uses summed used blocks / summed total blocks ×100 when total >0 | Missing/invalid → `"not supported"`; Ollama/LM Studio/ComfyUI/generic `openai` unsupported. Not total GPU memory usage. |
 | `… tok/s` (generation); prompt throughput (JSON-only) | `E.prompt_tokens_per_s`, `E.gen_tokens_per_s` | Sum of per-series counter deltas below ×1000 / elapsed milliseconds between probes | Missing counter → `"not supported"`; first probe, changed series/kind/model, any series reset, or nonpositive elapsed → `"warming up"`. These average between probes, not sampler ticks or per-request latency. |
 | `loaded: name size` / `idle` | `E.loaded_models[].name`, `.size_bytes` | Ollama `/api/ps` `models[].name`, `models[].size`, bytes | Missing name/size omits item. Empty models is a detected idle Ollama, not an absent endpoint; `size_vram` is not used. Other kinds return empty list. |
-| Owner PID (JSON-only) | `E.pid` | Listening-socket association to a GPU process (directly or through a process in the same container); otherwise Docker-public-port matching GPU process with largest known GPU bytes; otherwise any process tagged with the same engine kind, preferring known/larger GPU allocation, then lower PID | `null` without an association; a CPU-only tagged process can be selected by the final fallback, which is not proof of socket ownership. |
+| Owner PID (JSON-only) | `E.pid` | Listening-socket association to a GPU process (directly, through a process in the same container, or through its same-session non-container parent); otherwise Docker-public-port matching GPU process with largest known GPU bytes; otherwise any process tagged with the same engine kind, preferring known/larger GPU allocation, then lower PID | `null` without an association; a CPU-only tagged process can be selected by the final fallback, which is not proof of socket ownership. |
 | `[container]` | `E.container` | Associated process container name, fallback 12-character ID | `null` without associated container; Docker naming requires socket access. |
 
 Without metrics, all five running/waiting/KV/prompt-rate/generation-rate fields
@@ -587,6 +601,15 @@ metric and yields `"not supported"`, not zero.
 | `mistralrs` · `/metrics` | `mistralrs_sequences_running` / `mistralrs_sequences_waiting` | sum(`mistralrs_kv_cache_blocks_used`) / sum(`mistralrs_kv_cache_blocks_total`), only when total >0 | `mistralrs_prefill_tokens_processed_total` / `mistralrs_decode_tokens_processed_total` |
 | `lemonade` · `/metrics` | — / — | — | `lemonade_prompt_tokens_total` / `lemonade_output_tokens_total` |
 
+**Basalt** (`basalt` · `/metrics`, JSON, not Prometheus): running is
+`live.slots.active`, waiting is `live.queued` (nonnegative integers that fit
+`u32`, else `"not supported"`). Prompt and generation rates use the counters
+`totals.prompt` (prompt tokens, including reused cache) and `totals.written`
+(generated tokens) with the same delta rules as above; a changed `totals.since`
+(Basalt's accounting window) counts as a reset and warms up. Totals advance when
+requests finish, so a long request shows as a burst. There is no KV fraction;
+`kv_cache_pct` is `"not supported"`.
+
 Despite its name, vLLM **`kv_cache_usage_perc` is a 0–1 fraction**: 0.81 becomes
 81%. This conversion is intentionally different from PSI, where 0.81 stays
 0.81%. Engine compatibility is limited to the metric names above; recognizing
@@ -620,8 +643,8 @@ In this table `P` means `processes[]`.
 | `SESS PEAK` after `RSS` | `P.peak_rss_bytes` | Maximum sampled RSS for the same (PID,start_ticks) in this collector session | Plain number; zero fallbacks can occur as above. Shown when width permits, not JSON-only. Not kernel lifetime VmHWM. |
 | `SESS PEAK` after `GPU` | `P.peak_gpu_bytes` | Maximum known sampled GPU size for same identity; retains previous known peak through unknown sizes | `null` until known. Shown when width permits. In-memory only, not lifetime maximum. |
 | Container ID/name in `NAME` | `P.container.id`, `P.container.name` | `/proc/{pid}/cgroup` 64-hex ID after docker-, /docker/, cri-containerd-, or /libpod-; ID displayed as first 12 chars. Name = Docker socket `/containers/json` matching `Id`, first `Names` entry without leading slash | Whole container `null` if no ID; name `null` on missing/malformed/inaccessible Docker response; ID remains. |
-| Engine suffix | `P.engine` | Case-insensitive comm name / basenames (text after the last `/`) of the first three NUL-separated cmdline elements for NVML-associated processes, or container name for any process. Tags: lmstudio (lmstudio/llmster/lm-studio), mistralrs (mistralrs/mistral.rs), lemonade, dynamo, vllm, ollama, llamacpp (llama-server/llama.cpp/llama_cpp), sglang, trtllm (trtllm/tensorrt_llm/tensorrt-llm), comfyui | `null` without match. Executable/module-name heuristic, not evidence the endpoint is serving; parent-directory names do not classify a process. |
-| `HINT` | `P.hints[]` | `loading copy?` when the double-copy rule matches | Empty if rule does not match/measurements unknown. Not proof the copy is unnecessary. |
+| Engine suffix | `P.engine` | Case-insensitive comm name / basenames (text after the last `/`) of the first three NUL-separated cmdline elements for NVML-associated processes, or container name for any process. Tags: lmstudio (lmstudio/llmster/lm-studio), mistralrs (mistralrs/mistral.rs), lemonade, dynamo, vllm, ollama, llamacpp (llama-server/llama.cpp/llama_cpp), sglang, trtllm (trtllm/tensorrt_llm/tensorrt-llm), comfyui, basalt | `null` without match. Executable/module-name heuristic, not evidence the endpoint is serving; parent-directory names do not classify a process. |
+| `HINT` | `P.hints[]` | `loading copy?` when the double-copy rule matches, including recent RssAnon growth | Empty if rule does not match/measurements unknown, and once RssAnon has not grown for 60 s, so engines that keep weights or experts in host memory by design stop warning. Not proof the copy is unnecessary. |
 
 The TUI's NAME base uses the first space-delimited token of `P.cmd` (argv0)
 instead of `P.name` only when the latter is exactly 15 characters and argv0
