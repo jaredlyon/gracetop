@@ -119,6 +119,30 @@ impl EngineCollector {
         }
         self.last_probe = Some(ctx.now_unix_ms);
         let gpu_procs: Vec<_> = procs.iter().filter(|p| p.gpu_bytes.is_some()).collect();
+        // A native API front end that spawned its GPU worker (python server → engine binary)
+        // owns that worker's GPU; the session check keeps systemd/init parents out.
+        let session_of = |pid: u32| {
+            host.read(&format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|text| parent_and_session(&text))
+        };
+        let mut gpu_children = BTreeMap::new();
+        for &gpu in &gpu_procs {
+            if gpu.container.is_some() {
+                continue;
+            }
+            let Some((parent, session)) = session_of(gpu.pid) else {
+                continue;
+            };
+            if parent > 1
+                && session_of(parent).is_some_and(|(_, parent_session)| parent_session == session)
+            {
+                let child = gpu_children.entry(parent).or_insert(gpu);
+                if gpu_size(gpu) > gpu_size(child) {
+                    *child = gpu;
+                }
+            }
+        }
         let mut owners = BTreeMap::new();
         let mut inodes = BTreeMap::new();
         for process in procs {
@@ -135,6 +159,13 @@ impl EngineCollector {
                             .is_some_and(|(gpu, api)| gpu.id == api.id)
                     })
                     .max_by_key(|gpu| gpu_size(gpu))
+                    .or_else(|| {
+                        process
+                            .container
+                            .is_none()
+                            .then(|| gpu_children.get(&process.pid).copied())
+                            .flatten()
+                    })
                 else {
                     continue;
                 };
@@ -161,22 +192,29 @@ impl EngineCollector {
             }
         }
         let mut listeners = BTreeSet::new();
+        let mut specific_owners = BTreeMap::new();
         for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
             if let Ok(text) = host.read(path) {
                 for (inode, ip, port) in listen_sockets(&text) {
                     listeners.insert((ip, port));
-                    if loopback_reachable(ip)
-                        && let Some(process) = inodes.get(&inode)
-                    {
-                        let owner = owners
-                            .entry(port)
-                            .or_insert((*process, IpAddr::V4(Ipv4Addr::LOCALHOST)));
+                    if let Some(process) = inodes.get(&inode) {
+                        let owner = if loopback_reachable(ip) {
+                            owners
+                                .entry(port)
+                                .or_insert((*process, IpAddr::V4(Ipv4Addr::LOCALHOST)))
+                        } else {
+                            specific_owners.entry(port).or_insert((*process, ip))
+                        };
                         if gpu_size(process) > gpu_size(owner.0) {
-                            owner.0 = process;
+                            *owner = (process, owner.1);
                         }
                     }
                 }
             }
+        }
+        // A specific-IP socket owner counts only where no loopback owner exists.
+        for (port, owner) in specific_owners {
+            owners.entry(port).or_insert(owner);
         }
         if gpu_procs.iter().any(|p| p.container.is_some()) && ctx.now_unix_ms >= self.docker_after {
             self.docker_ports.clear();
@@ -443,6 +481,7 @@ impl EngineCollector {
             .get(&probe.port)
             .map(|engine| engine.kind.clone());
         if let Some(kind) = &known
+            && kind != "basalt"
             && (kind == "trtllm" || !self.trtllm_ports.contains(&probe.port))
             && self
                 .tokens
@@ -540,6 +579,28 @@ impl EngineCollector {
                 });
                 return Ok(Some(engine));
             }
+        }
+        // A /v1/models timeout keeps a known Basalt row and its last model.
+        if owned_by == Some("basalt") || (retry_model && known.as_deref() == Some("basalt")) {
+            let json = match probe.get("/metrics") {
+                Ok(text) => serde_json::from_str::<Value>(&text).ok(),
+                Err(error) if terminal_error(&error) => return Err(error),
+                Err(_) => None,
+            };
+            let model = id.or_else(|| {
+                self.cached
+                    .get(&probe.port)
+                    .and_then(|cached| cached.model.clone())
+            });
+            let mut engine = match json {
+                Some(json) => self.basalt_metrics(probe.port, &json, model.as_deref(), now),
+                None => {
+                    self.tokens.remove(&probe.port);
+                    empty_engine("basalt", probe.port)
+                }
+            };
+            engine.model = model;
+            return Ok(Some(engine));
         }
         if !self.trtllm_ports.contains(&probe.port) {
             for (path, expected) in [("/v1/metrics", Some("nim")), ("/metrics", None)] {
@@ -678,6 +739,53 @@ impl EngineCollector {
             return Ok(Some(engine));
         }
         Ok(None)
+    }
+
+    /// Basalt's `/metrics` is a JSON status document, not Prometheus text.
+    fn basalt_metrics(&mut self, port: u16, json: &Value, model: Option<&str>, now: u64) -> Engine {
+        let mut engine = empty_engine("basalt", port);
+        let live = json.get("live");
+        let count = |value: Option<&Value>| {
+            value
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .map_or_else(|| Val::na("not supported"), Val::Ok)
+        };
+        engine.running = count(live.and_then(|live| live.get("slots")?.get("active")));
+        engine.waiting = count(live.and_then(|live| live.get("queued")));
+        let totals = json.get("totals");
+        let series = |key: &str| {
+            let value = totals?.get(key)?.as_f64().filter(|v| v.is_finite())?;
+            Some(Series::from([(vec![key.to_owned()], value)]))
+        };
+        let prompt = series("prompt");
+        let generated = series("written");
+        let model = model.map(str::to_owned);
+        let previous = self
+            .tokens
+            .get(&port)
+            .filter(|p| p.kind == "basalt" && p.model == model);
+        engine.prompt_tokens_per_s = token_rate(
+            previous.and_then(|p| p.prompt.as_ref().map(|series| (p.at, series))),
+            prompt.as_ref(),
+            now,
+        );
+        engine.gen_tokens_per_s = token_rate(
+            previous.and_then(|p| p.generated.as_ref().map(|series| (p.at, series))),
+            generated.as_ref(),
+            now,
+        );
+        self.tokens.insert(
+            port,
+            TokenCounters {
+                at: now,
+                kind: "basalt".into(),
+                model,
+                prompt,
+                generated,
+            },
+        );
+        engine
     }
 
     fn seed_model(&mut self, port: u16, metrics: &Metrics, id: Option<&str>) {
@@ -1003,6 +1111,14 @@ fn queue_size(json: &Value, key: &str) -> Val<u32> {
         .and_then(|q| u32::try_from(q.len()).ok())
         .map(Val::Ok)
         .unwrap_or_else(|| Val::na("not supported"))
+}
+
+/// `/proc/<pid>/stat` fields 4 (ppid) and 6 (session).
+fn parent_and_session(text: &str) -> Option<(u32, u32)> {
+    let mut fields = text.get(text.rfind(')')? + 1..)?.split_whitespace();
+    let parent = fields.nth(1)?.parse().ok()?;
+    let session = fields.nth(1)?.parse().ok()?;
+    Some((parent, session))
 }
 
 fn listen_sockets(text: &str) -> Vec<(u64, IpAddr, u16)> {
@@ -2862,6 +2978,105 @@ mod tests {
                 .all(|e| e.container.as_deref() == Some("inference"))
         );
         assert!(!host.calls.borrow().iter().any(|(port, _)| *port == 9002));
+    }
+
+    /// python front end (pid 41) listens on 192.0.2.10:18000; its child 42 owns the GPU.
+    fn native_front_end(owned_by: &str, parent_session: u32) -> (Fake, [Process; 2]) {
+        let mut host = Fake::default();
+        host.files.insert(
+            "/proc/41/stat".into(),
+            format!("41 (python) S 7 41 {parent_session} 0 -1"),
+        );
+        host.files
+            .insert("/proc/42/stat".into(), "42 (basalt) S 41 42 41 0 -1".into());
+        host.links
+            .insert("/proc/41/fd/3".into(), "socket:[555]".into());
+        host.files.insert(
+            "/proc/net/tcp".into(),
+            "0: 0A0200C0:4650 00000000:0000 0A 0:0 00:0 0 1000 0 555".into(),
+        );
+        host.bodies.insert(
+            (18000, "/v1/models".into()),
+            format!(r#"{{"data":[{{"id":"example-model","owned_by":"{owned_by}"}}]}}"#),
+        );
+        (
+            host,
+            [process(41, None, None), process(42, Some(100), None)],
+        )
+    }
+
+    fn basalt_status(active: u32, queued: u32, prompt: u64, written: u64) -> String {
+        format!(
+            r#"{{"live":{{"queued":{queued},"slots":{{"active":{active},"total":2}}}},"totals":{{"prompt":{prompt},"written":{written}}}}}"#
+        )
+    }
+
+    #[test]
+    fn basalt_front_end_owns_its_gpu_child_on_a_specific_ip() {
+        let cfg = Config::default();
+        let (mut host, procs) = native_front_end("basalt", 41);
+        host.bodies
+            .insert((18000, "/metrics".into()), basalt_status(1, 2, 1000, 100));
+        let mut collector = EngineCollector::new();
+        let mut sample = |host: &Fake, now| {
+            collector.sample(
+                host,
+                &Ctx {
+                    now_unix_ms: now,
+                    dt_secs: None,
+                    cfg: &cfg,
+                },
+                &procs,
+            )
+        };
+        let first = sample(&host, 0);
+        assert_eq!(first.len(), 1);
+        let row = &first[0];
+        assert_eq!(
+            (row.kind.as_str(), row.port, row.model.as_deref(), row.pid),
+            ("basalt", 18000, Some("example-model"), Some(42))
+        );
+        assert_eq!(
+            (row.running.clone(), row.waiting.clone()),
+            (Val::Ok(1), Val::Ok(2))
+        );
+        assert_eq!(row.kv_cache_pct, Val::na("not supported"));
+        assert_eq!(row.gen_tokens_per_s, Val::na("warming up"));
+        host.bodies
+            .insert((18000, "/metrics".into()), basalt_status(0, 0, 3000, 600));
+        let second = sample(&host, 5000);
+        assert_eq!(second[0].prompt_tokens_per_s, Val::Ok(400.0));
+        assert_eq!(second[0].gen_tokens_per_s, Val::Ok(100.0));
+        let specific: IpAddr = "192.0.2.10".parse().unwrap();
+        let addrs = host.addrs.borrow();
+        assert!(addrs.contains(&(specific, 18000)));
+        assert!(
+            addrs
+                .iter()
+                .filter(|(_, port)| *port == 18000)
+                .all(|(ip, _)| *ip == specific)
+        );
+    }
+
+    #[test]
+    fn native_front_end_shows_as_generic_openai_only_in_its_childs_session() {
+        let cfg = Config::default();
+        for (parent_session, expected) in [(41, Some("openai")), (7, None)] {
+            let (host, procs) = native_front_end("example-org", parent_session);
+            let rows = EngineCollector::new().sample(
+                &host,
+                &Ctx {
+                    now_unix_ms: 0,
+                    dt_secs: None,
+                    cfg: &cfg,
+                },
+                &procs,
+            );
+            assert_eq!(rows.first().map(|row| row.kind.as_str()), expected);
+            if expected.is_none() {
+                assert!(host.calls.borrow().iter().all(|(port, _)| *port != 18000));
+            }
+        }
     }
 
     #[test]

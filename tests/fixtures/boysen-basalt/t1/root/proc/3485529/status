@@ -1,0 +1,59 @@
+Name:	colord
+Umask:	0022
+State:	S (sleeping)
+Tgid:	3485529
+Ngid:	0
+Pid:	3485529
+PPid:	1
+TracerPid:	0
+Uid:	120	120	120	120
+Gid:	122	122	122	122
+FDSize:	512
+Groups:	122 
+NStgid:	3485529
+NSpid:	3485529
+NSpgid:	3485529
+NSsid:	3485529
+Kthread:	0
+VmPeak:	  394948 kB
+VmSize:	  333204 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	   13952 kB
+VmRSS:	   13952 kB
+RssAnon:	    4876 kB
+RssFile:	    9076 kB
+RssShmem:	       0 kB
+VmData:	   37976 kB
+VmStk:	     132 kB
+VmExe:	     264 kB
+VmLib:	   13168 kB
+VmPTE:	     128 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xffffffffffffff
+Threads:	4
+SigQ:	0/512927
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	0000000000000000
+SigIgn:	0000000000001000
+SigCgt:	0000000100000000
+CapInh:	0000000000000000
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	000001c000000000
+CapAmb:	0000000000000000
+NoNewPrivs:	1
+Seccomp:	2
+Seccomp_filters:	15
+Speculation_Store_Bypass:	thread vulnerable
+SpeculationIndirectBranch:	unknown
+Cpus_allowed:	fffff
+Cpus_allowed_list:	0-19
+Mems_allowed:	00000000,00000001
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	146
+nonvoluntary_ctxt_switches:	0

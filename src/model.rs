@@ -382,7 +382,7 @@ pub struct Process {
     pub peak_gpu_bytes: Option<u64>,
     pub container: Option<Container>,
     /// "lmstudio" | "mistralrs" | "lemonade" | "dynamo" | "vllm" | "ollama" |
-    /// "llamacpp" | "sglang" | "trtllm" | "comfyui"
+    /// "llamacpp" | "sglang" | "trtllm" | "comfyui" | "basalt"
     pub engine: Option<String>,
     /// e.g. "loading copy?"
     pub hints: Vec<String>,

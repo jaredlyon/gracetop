@@ -1,0 +1,12 @@
+{
+  "/": {
+    "avail_bytes": 3136199815168,
+    "free_bytes": 3341040668672,
+    "total_bytes": 4031871553536
+  },
+  "/boot/efi": {
+    "avail_bytes": 305168384,
+    "free_bytes": 305168384,
+    "total_bytes": 311844864
+  }
+}

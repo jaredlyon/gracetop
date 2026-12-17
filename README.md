@@ -76,16 +76,20 @@ for top-style per-core percentages (one busy core = 100%). JSON
 The engines panel recognizes vLLM (`vllm`), SGLang (`sglang`), llama.cpp
 (`llamacpp`), TensorRT-LLM (`trtllm`), Ollama (`ollama`), ComfyUI (`comfyui`),
 LM Studio (`lmstudio`), NVIDIA NIM (`nim`), Dynamo (`dynamo`), mistral.rs
-(`mistralrs`), and Lemonade (`lemonade`). A GPU-owned OpenAI-compatible port can
-also show a generic `openai` row. Ollama shows resident models and LM Studio
-shows loaded model IDs, not request/KV/token metrics. Default/configured ports
+(`mistralrs`), Lemonade (`lemonade`), and Basalt (`basalt`). A GPU-owned
+OpenAI-compatible port can also show a generic `openai` row; a native API
+server counts as GPU-owned when it spawned the GPU worker process (for example
+a Python front end that launches the engine binary). Ollama shows resident
+models and LM Studio shows loaded model IDs, not request/KV/token metrics.
+Default/configured ports
 also cover native engines listening only on a specific local IP. Once an engine
 is identified on a GPU-owned non-default/non-configured port, probing continues
 while the same container or process lives, unless the connection is refused.
 Rows with a shared metrics-enablement reason show `metrics off: <reason>`;
 path-like model IDs are shortened, and `/v1/models` prefers loaded,
 non-`default` IDs. See [Engines in METRICS.md](METRICS.md#engines) for the exact
-selection rules, detection, default ports, and unsupported fields.
+selection rules, detection, default ports, and unsupported fields. Your engine
+missing? See [Help recognize more engines](#help-recognize-more-engines).
 
 ## Install
 
@@ -301,6 +305,35 @@ cargo deb --no-build
 
 CI runs fmt, clippy and fixture/unit tests on GitHub-hosted arm64 and x86_64 Linux
 runners. Before a release, smoke-test both Sparks with real NVML and engine data.
+
+## Help recognize more engines
+
+Engine recognition is checked on real DGX Spark deployments of vLLM, SGLang,
+llama.cpp, TensorRT-LLM, Ollama, LM Studio, mistral.rs, Dynamo, Lemonade,
+Basalt, and a generic OpenAI-compatible server. NIM and ComfyUI follow their
+documentation but haven't been run on real deployments. Plenty of setups have
+never been tried at all: other engines, Kubernetes or Podman, Docker with
+`userland-proxy=false`,
+multi-node launchers, wrappers that put the API and the GPU worker in different
+processes, or endpoints behind authentication. If gracetop shows no row, the
+wrong kind, or `n/a` where your engine has the number, a pull request is very
+welcome, especially from people running hardware or software we don't have.
+
+A good engine PR:
+
+- Identifies the engine from what it already serves passively: an ownership
+  marker in `/v1/models`, metric-name prefixes, or a documented status endpoint.
+  Probing stays HTTP GET only, to this machine, with no inference, POST,
+  model loading, or reads that drain a queue (TensorRT-LLM's `/metrics` does).
+- Adds the detection in `src/collect/engines.rs` (and a process tag in
+  `engine_tag` in `src/collect/procs.rs` if the binary has a distinctive name),
+  with unit tests built from real responses that use neutral identifiers.
+- Updates the engine list above and [Engines in METRICS.md](METRICS.md#engines).
+- Says which engine version and launch command you tested, and attaches a
+  redacted `gracetop --record` capture or the relevant endpoint responses.
+
+Not ready to write code? Open an issue with the same details. Everything else
+is in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Contributing and license
 

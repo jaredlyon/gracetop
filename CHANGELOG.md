@@ -6,6 +6,23 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Basalt engine kind (`basalt`): running/waiting slots and prompt/generation
+  token rates from its JSON `/metrics`.
+- README section inviting pull requests for engines and setups we haven't
+  tested.
+
+### Fixed
+
+- A native API server whose GPU work runs in a child process it spawned (for
+  example a Python front end launching the engine binary) now counts as
+  GPU-owned, including when it listens only on a specific local IP. Such
+  engines were missing from the engines panel.
+- The `loading copy?` hint and warning only fire while host anon memory is
+  still growing, so engines that keep weights or experts in host memory by
+  design no longer warn permanently.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added
