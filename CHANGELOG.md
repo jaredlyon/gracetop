@@ -6,22 +6,24 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-17
+
 ### Added
 
 - Basalt engine kind (`basalt`): running/waiting slots and prompt/generation
-  token rates from its JSON `/metrics`.
+  token rates from its JSON `/metrics` ([#14](https://github.com/jaredlyon/gracetop/pull/14)).
 - README section inviting pull requests for engines and setups we haven't
-  tested.
+  tested ([#14](https://github.com/jaredlyon/gracetop/pull/14)).
 
 ### Fixed
 
 - A native API server whose GPU work runs in a child process it spawned (for
   example a Python front end launching the engine binary) now counts as
   GPU-owned, including when it listens only on a specific local IP. Such
-  engines were missing from the engines panel.
+  engines were missing from the engines panel ([#14](https://github.com/jaredlyon/gracetop/pull/14)).
 - The `loading copy?` hint and warning only fire while host anon memory is
   still growing, so engines that keep weights or experts in host memory by
-  design no longer warn permanently.
+  design no longer warn permanently ([#14](https://github.com/jaredlyon/gracetop/pull/14)).
 
 ## [0.2.0] - 2026-12-09
 
@@ -140,6 +142,7 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Restored the terminal before exiting on SIGTERM or SIGINT in TUI mode. A second delivery of the same signal, or SIGHUP, terminates immediately without terminal cleanup.
 - Included Debian copyright metadata and the complete Gruvbox MIT/X11 license.
 
-[Unreleased]: https://github.com/jaredlyon/gracetop/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/jaredlyon/gracetop/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/jaredlyon/gracetop/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/jaredlyon/gracetop/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jaredlyon/gracetop/releases/tag/v0.1.0
