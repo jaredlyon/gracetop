@@ -12,6 +12,8 @@ pub struct ProcCollector {
     users_at: Option<u64>,
     docker_names: BTreeMap<String, String>,
     docker_after: u64,
+    /// Sum of tick intervals; unlike `now_unix_ms` it never jumps with the wall clock.
+    elapsed_ms: u64,
 }
 
 /// Host anon memory must rise this much above its last mark to count as growing...
@@ -45,6 +47,9 @@ impl ProcCollector {
         ctx: &Ctx,
         gpu: &GpuAlloc,
     ) -> (Vec<Process>, Vec<Alert>) {
+        self.elapsed_ms = self
+            .elapsed_ms
+            .saturating_add(ctx.dt_secs.map_or(0, |dt| (dt * 1000.0).round() as u64));
         if self
             .users_at
             .is_none_or(|at| ctx.now_unix_ms.saturating_sub(at) >= 60_000)
@@ -153,7 +158,7 @@ impl ProcCollector {
             // First sight has no history, so it never counts as growth.
             let (anon_mark, anon_grew_ms) = match prev {
                 Some(p) if anon_bytes >= p.anon_mark.saturating_add(ANON_GROWTH_BYTES) => {
-                    (anon_bytes, Some(ctx.now_unix_ms))
+                    (anon_bytes, Some(self.elapsed_ms))
                 }
                 Some(p) => (p.anon_mark.min(anon_bytes), p.anon_grew_ms),
                 None => (anon_bytes, None),
@@ -169,7 +174,7 @@ impl ProcCollector {
                 },
             );
             let growing = anon_grew_ms
-                .is_some_and(|at| ctx.now_unix_ms.saturating_sub(at) < ANON_GROWTH_WINDOW_MS);
+                .is_some_and(|at| self.elapsed_ms.saturating_sub(at) < ANON_GROWTH_WINDOW_MS);
             let mut hints = Vec::new();
             if growing
                 && known_gpu.is_some_and(|size| {
@@ -519,11 +524,12 @@ mod tests {
         assert_eq!(second[0].hints, ["loading copy?"]); // Grew 64 MiB: 150 → 214 MiB.
         assert_eq!(alerts.len(), 1);
         assert_eq!(second[0].peak_rss_bytes, 256 << 20);
+        // The window follows tick intervals, not wall-clock steps (here the wall clock goes back).
         let (steady, alerts) = collector.sample(
             &host,
             &Ctx {
-                now_unix_ms: 60_999,
-                dt_secs: Some(1.0),
+                now_unix_ms: 0,
+                dt_secs: Some(59.999),
                 cfg: &cfg,
             },
             &gpu,
@@ -533,8 +539,8 @@ mod tests {
         let (steady, alerts) = collector.sample(
             &host,
             &Ctx {
-                now_unix_ms: 61_000,
-                dt_secs: Some(1.0),
+                now_unix_ms: 0,
+                dt_secs: Some(0.001),
                 cfg: &cfg,
             },
             &gpu,

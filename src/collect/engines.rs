@@ -198,23 +198,18 @@ impl EngineCollector {
                 for (inode, ip, port) in listen_sockets(&text) {
                     listeners.insert((ip, port));
                     if let Some(process) = inodes.get(&inode) {
-                        let owner = if loopback_reachable(ip) {
-                            owners
-                                .entry(port)
-                                .or_insert((*process, IpAddr::V4(Ipv4Addr::LOCALHOST)))
+                        let (map, address) = if loopback_reachable(ip) {
+                            (&mut owners, IpAddr::V4(Ipv4Addr::LOCALHOST))
                         } else {
-                            specific_owners.entry(port).or_insert((*process, ip))
+                            (&mut specific_owners, ip)
                         };
+                        let owner = map.entry(port).or_insert((*process, address));
                         if gpu_size(process) > gpu_size(owner.0) {
-                            *owner = (process, owner.1);
+                            *owner = (process, address);
                         }
                     }
                 }
             }
-        }
-        // A specific-IP socket owner counts only where no loopback owner exists.
-        for (port, owner) in specific_owners {
-            owners.entry(port).or_insert(owner);
         }
         if gpu_procs.iter().any(|p| p.container.is_some()) && ctx.now_unix_ms >= self.docker_after {
             self.docker_ports.clear();
@@ -290,6 +285,10 @@ impl EngineCollector {
             {
                 owners.entry(port).or_insert((process, *ip));
             }
+        }
+        // A specific-IP socket owner counts only where no loopback or Docker owner exists.
+        for (port, owner) in specific_owners {
+            owners.entry(port).or_insert(owner);
         }
         let ports: BTreeSet<_> = DEFAULT_ENGINE_PORTS
             .iter()
@@ -581,17 +580,27 @@ impl EngineCollector {
             }
         }
         // A /v1/models timeout keeps a known Basalt row and its last model.
-        if owned_by == Some("basalt") || (retry_model && known.as_deref() == Some("basalt")) {
+        if owned_by == Some("basalt")
+            || (retry_model
+                && known.as_deref() == Some("basalt")
+                && !self.trtllm_ports.contains(&probe.port))
+        {
             let json = match probe.get("/metrics") {
                 Ok(text) => serde_json::from_str::<Value>(&text).ok(),
                 Err(error) if terminal_error(&error) => return Err(error),
                 Err(_) => None,
             };
-            let model = id.or_else(|| {
-                self.cached
-                    .get(&probe.port)
-                    .and_then(|cached| cached.model.clone())
-            });
+            // The model whose counters this snapshot holds, then the API's, then the last one.
+            let model = json
+                .as_ref()
+                .and_then(|json| json.get("engine")?.get("model")?.as_str())
+                .map(display_model_id)
+                .or(id)
+                .or_else(|| {
+                    self.cached
+                        .get(&probe.port)
+                        .and_then(|cached| cached.model.clone())
+                });
             let mut engine = match json {
                 Some(json) => self.basalt_metrics(probe.port, &json, model.as_deref(), now),
                 None => {
@@ -754,9 +763,14 @@ impl EngineCollector {
         engine.running = count(live.and_then(|live| live.get("slots")?.get("active")));
         engine.waiting = count(live.and_then(|live| live.get("queued")));
         let totals = json.get("totals");
+        // `since` marks the accounting window; a new one must not be subtracted from the old.
+        let since = totals
+            .and_then(|totals| totals.get("since"))
+            .map(Value::to_string)
+            .unwrap_or_default();
         let series = |key: &str| {
             let value = totals?.get(key)?.as_f64().filter(|v| v.is_finite())?;
-            Some(Series::from([(vec![key.to_owned()], value)]))
+            Some(Series::from([(vec![key.to_owned(), since.clone()], value)]))
         };
         let prompt = series("prompt");
         let generated = series("written");
@@ -1036,9 +1050,9 @@ fn pick_model_card(data: &[Value]) -> Option<&Value> {
         .filter(has_id)
         .find(|card| {
             card.get("id").and_then(Value::as_str) != Some("default")
-                && card
-                    .get("status")
-                    .is_none_or(|status| status.as_str() == Some("loaded"))
+                && card.get("status").is_none_or(|status| {
+                    status.get("value").unwrap_or(status).as_str() == Some("loaded")
+                })
         })
         .or_else(|| data.iter().find(has_id))
 }
@@ -3077,6 +3091,152 @@ mod tests {
                 assert!(host.calls.borrow().iter().all(|(port, _)| *port != 18000));
             }
         }
+    }
+
+    #[test]
+    fn basalt_row_follows_the_metrics_model_and_counter_epoch() {
+        let cfg = Config::default();
+        let mut host = Fake::default();
+        host.bodies.insert(
+            (8000, "/v1/models".into()),
+            r#"{"data":[{"id":"model-a","owned_by":"basalt","status":{"value":"unloaded"}},{"id":"model-b","owned_by":"basalt","status":{"value":"loaded"}}]}"#.into(),
+        );
+        let mut collector = EngineCollector::new();
+        let mut step = |engine: &str, since: u64, prompt: u64, written: u64, now: u64| {
+            host.bodies.insert(
+                (8000, "/metrics".into()),
+                format!(
+                    r#"{{{engine}"live":{{"queued":0,"slots":{{"active":0}}}},"totals":{{"since":{since},"prompt":{prompt},"written":{written}}}}}"#
+                ),
+            );
+            let rows = collector.sample(
+                &host,
+                &Ctx {
+                    now_unix_ms: now,
+                    dt_secs: None,
+                    cfg: &cfg,
+                },
+                &[],
+            );
+            (rows[0].model.clone(), rows[0].gen_tokens_per_s.clone())
+        };
+        let current = r#""engine":{"model":"model-c"},"#;
+        assert_eq!(step(current, 1, 100, 100, 0).0.as_deref(), Some("model-c"));
+        // Counters restarted under a new epoch and already passed the old values.
+        assert_eq!(step(current, 2, 200, 200, 5000).1, Val::na("warming up"));
+        assert_eq!(step(current, 2, 300, 250, 10_000).1, Val::Ok(10.0));
+        // Without a metrics model, the API's loaded card wins over the first card.
+        assert_eq!(step("", 2, 300, 250, 15_000).0.as_deref(), Some("model-b"));
+    }
+
+    #[test]
+    fn cached_basalt_timeout_never_reads_metrics_on_a_trtllm_port() {
+        let cfg = Config::default();
+        for trtllm in [false, true] {
+            let mut host = Fake::default();
+            host.errors
+                .insert((8000, "/v1/models".into()), io::ErrorKind::TimedOut);
+            host.bodies
+                .insert((8000, "/metrics".into()), basalt_status(1, 0, 10, 10));
+            let mut collector = EngineCollector::new();
+            let mut cached = empty_engine("basalt", 8000);
+            cached.model = Some("example-model".into());
+            collector.cached.insert(8000, cached);
+            if trtllm {
+                collector.trtllm_ports.insert(8000);
+            }
+            let rows = collector.sample(
+                &host,
+                &Ctx {
+                    now_unix_ms: 0,
+                    dt_secs: None,
+                    cfg: &cfg,
+                },
+                &[],
+            );
+            let metrics_read = host.calls.borrow().contains(&(8000, "/metrics".to_owned()));
+            assert_eq!(metrics_read, !trtllm);
+            if !trtllm {
+                assert_eq!(
+                    (rows[0].kind.as_str(), rows[0].model.as_deref()),
+                    ("basalt", Some("example-model"))
+                );
+                assert_eq!(rows[0].running, Val::Ok(1));
+            }
+        }
+    }
+
+    #[test]
+    fn larger_specific_ip_owner_keeps_its_own_address() {
+        let cfg = Config::default();
+        let mut host = Fake::default();
+        for (pid, inode) in [(42, 555), (43, 666)] {
+            host.links
+                .insert(format!("/proc/{pid}/fd/7"), format!("socket:[{inode}]"));
+        }
+        host.files.insert(
+            "/proc/net/tcp".into(),
+            "0: 0A0200C0:4650 00000000:0000 0A 0:0 00:0 0 1000 0 555\n1: 140200C0:4650 00000000:0000 0A 0:0 00:0 0 1000 0 666".into(),
+        );
+        host.bodies.insert(
+            (18000, "/v1/models".into()),
+            r#"{"data":[{"id":"example-model","owned_by":"basalt"}]}"#.into(),
+        );
+        let rows = EngineCollector::new().sample(
+            &host,
+            &Ctx {
+                now_unix_ms: 0,
+                dt_secs: None,
+                cfg: &cfg,
+            },
+            &[process(42, Some(100), None), process(43, Some(200), None)],
+        );
+        assert_eq!((rows[0].port, rows[0].pid), (18000, Some(43)));
+        let larger: IpAddr = "192.0.2.20".parse().unwrap();
+        assert!(
+            host.addrs
+                .borrow()
+                .iter()
+                .filter(|(_, port)| *port == 18000)
+                .all(|(ip, _)| *ip == larger)
+        );
+    }
+
+    #[test]
+    fn loopback_docker_mapping_overrides_native_specific_ip_owner() {
+        let cfg = Config::default();
+        let mut host = Fake::default();
+        host.links
+            .insert("/proc/42/fd/7".into(), "socket:[555]".into());
+        host.files.insert(
+            "/proc/net/tcp".into(),
+            "0: 0A0200C0:2328 00000000:0000 0A 0:0 00:0 0 1000 0 555\n1: 0100007F:2328 00000000:0000 0A 0:0 00:0 0 1000 0 777".into(),
+        );
+        host.docker = Some(
+            r#"[{"Id":"abcdef123456","Ports":[{"Type":"tcp","IP":"127.0.0.1","PublicPort":9000}]}]"#
+                .into(),
+        );
+        host.bodies.insert((9000, "/metrics".into()), VLLM.into());
+        let rows = EngineCollector::new().sample(
+            &host,
+            &Ctx {
+                now_unix_ms: 0,
+                dt_secs: None,
+                cfg: &cfg,
+            },
+            &[
+                process(42, Some(1000), None),
+                process(43, Some(100), Some("abcdef123456")),
+            ],
+        );
+        assert_eq!((rows[0].port, rows[0].pid), (9000, Some(43)));
+        assert!(
+            host.addrs
+                .borrow()
+                .iter()
+                .filter(|(_, port)| *port == 9000)
+                .all(|(ip, _)| *ip == IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
     }
 
     #[test]

@@ -77,7 +77,7 @@ are exact: `>` and `<` are strict; `>=` is inclusive.
 | Memory warning: `memory low: … available` | MemAvailable < fraction × MemTotal | `mem_warn_available_frac = 0.10` |
 | GPU `GPU{i} slowed: … at …% util` | util >= threshold AND an active slowdown bit | `throttle_min_util_pct = 50` percent |
 | GPU warning: `GPU{i} clock low under load: …/… MHz at …% util for …s, no reason reported` | util >= threshold AND SM clock < fraction × max AND no slowdown bit, continuously for threshold seconds | `stuck_min_util_pct = 80`, `stuck_clock_frac = 0.40`, `stuck_secs = 30` |
-| Process warning / `loading copy?` | Known GPU bytes > 0 AND RssAnon > fraction × GPU bytes AND RssAnon > byte threshold AND RssAnon grew within the last 60 s (rose ≥ 64 MiB above its mark; the mark resets at each growth and follows RssAnon down; a first sighting is not growth) | `double_copy_frac = 0.25`, `double_copy_min_bytes = 4294967296` (4 GiB); 64 MiB and 60 s are fixed |
+| Process warning / `loading copy?` | Known GPU bytes > 0 AND RssAnon > fraction × GPU bytes AND RssAnon > byte threshold AND RssAnon grew within the last 60 s of summed tick intervals, not wall-clock time (rose ≥ 64 MiB above its mark; the mark resets at each growth and follows RssAnon down; a first sighting is not growth) | `double_copy_frac = 0.25`, `double_copy_min_bytes = 4294967296` (4 GiB); 64 MiB and 60 s are fixed |
 | Thermal critical | Hottest collected sensor >= lowest critical trip − 5 °C | Fixed; no config key |
 | Thermal warning | Otherwise hottest >= lowest critical trip − 15 °C | Fixed; no config key |
 | SMART warning marker | critical_warning != 0 OR media_errors > 0 OR percentage_used >= 100 | Fixed; display marker, not an `alerts[]` entry |
@@ -391,7 +391,8 @@ same container, or a non-container process that is the direct parent of a
 non-container GPU process in the same session, `/proc/{pid}/stat` fields 4 and
 6, parent PID > 1) to `/proc/net/tcp{,6}` (`0A` state). A wildcard or loopback
 socket owner probes `127.0.0.1`; a socket on one specific local IP probes that
-IP, and a loopback socket on the same port wins. TCP `PublicPort` mappings in
+IP (the largest GPU owner among specific sockets, with its own address), and a
+loopback socket or any Docker owner on the same port wins. TCP `PublicPort` mappings in
 Docker `GET /containers/json` over
 `/var/run/docker.sock`. Docker bindings with IP `""`, `0.0.0.0`, `::`,
 `127.0.0.1`, or `::ffff:127.0.0.1` use `127.0.0.1`. A Docker port published
@@ -447,7 +448,8 @@ to full identification unless the error is terminal. `basalt` is not a
 Prometheus kind and always uses full identification. Full identification tries:
 
 1. `/v1/models`: pick the first `data[]` entry whose `id` is a nonempty string
-   other than `"default"` and whose `status` is absent or equals `"loaded"`.
+   other than `"default"` and whose `status` is absent or equals `"loaded"`
+   (either `"loaded"` or `{"value": "loaded"}`).
    If none qualifies, pick the first entry with a nonempty string `id`.
    Read `owned_by` from the picked card, falling back to `data[0].owned_by`.
    This selection applies everywhere a single model ID is read from
@@ -468,10 +470,11 @@ Prometheus kind and always uses full identification. Full identification tries:
    checks below: a replacement service can be found, or the old row expires
    under the three-miss rule.
    If `owned_by` is `basalt`, or `/v1/models` timed out on a cached `basalt`
-   row, GET `/metrics` and parse it as Basalt's JSON status document (see
-   Basalt below). A non-JSON or failed non-terminal response keeps a `basalt`
-   row with the model and `"not supported"` fields; a timeout keeps the last
-   model.
+   row whose port is not marked TRT-LLM, GET `/metrics` and parse it as
+   Basalt's JSON status document (see Basalt below). The model is that
+   document's `engine.model`, else the `/v1/models` ID, else the last model.
+   A non-JSON or failed non-terminal response keeps a `basalt` row with the
+   model and `"not supported"` fields.
 3. `/v1/metrics`: any metric in the `nim` table below identifies NIM, including
    older unprefixed metrics and newer backend-prefixed metrics.
 4. `/metrics`: match parsed metric-name prefixes, not comments or arbitrary
@@ -602,7 +605,9 @@ metric and yields `"not supported"`, not zero.
 `live.slots.active`, waiting is `live.queued` (nonnegative integers that fit
 `u32`, else `"not supported"`). Prompt and generation rates use the counters
 `totals.prompt` (prompt tokens, including reused cache) and `totals.written`
-(generated tokens) with the same delta rules as above. There is no KV fraction;
+(generated tokens) with the same delta rules as above; a changed `totals.since`
+(Basalt's accounting window) counts as a reset and warms up. Totals advance when
+requests finish, so a long request shows as a burst. There is no KV fraction;
 `kv_cache_pct` is `"not supported"`.
 
 Despite its name, vLLM **`kv_cache_usage_perc` is a 0–1 fraction**: 0.81 becomes
